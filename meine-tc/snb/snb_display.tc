@@ -1,0 +1,82 @@
+// snb_display.tc - Anzeige ueber den Charts im Layout des SNB-Screenshots.
+// Include fuer sml_chart_eco_shelly.tc (nach sml_chart_common.tc / eco_shelly_common.tc
+// einbinden). Ersetzt in WebCall() die Zeilen von sml_chart_render_totals() bis mbRows().
+//
+// Rechenregeln (aus dem Screenshot abgeleitet):
+//   Verbrauch (Bezug)  = Zaehler Bezug   - Basiswert  (sml_dval / sml_mval / sml_yval)
+//   Einspeisung        = Zaehler Einspeis- Basiswert  (sml_dval2 / sml_mval2 / sml_yval2)
+//   Verbrauch (Solar)  = -Einspeisung
+//   Verbrauch (Gesamt) = Bezug + Solar
+//   Erzeugung / PV-Leistung / Froster kommen aus den Globalvars (siehe unten).
+
+// ─── Globalvars (UDP, kompatibel mit Scripter g:name) ──────────────────────
+// Der Name ist der Schluessel fuer den UDP-Abgleich: er muss exakt wie im
+// Scripter heissen. Diese Variablen hier NIE zuweisen (auch nicht = 0),
+// sonst wuerde der Wert an die anderen Geraete gesendet.
+global float power;       // aktuelle abgerufene Leistung, wird jetzt in EverySecond() gesetzt und per UDP gesendet! - oder auch nicht :-(
+global float froster;     // Gefrierschrank, W
+global float froster2;    // Kuehlschrank, W
+global float pv_power;    // aktuelle PV-Leistung, W
+global float pv_day;      // Tageserzeugung, kWh
+global float pv_month;    // Monatserzeugung, kWh
+global float pv_year;    // Jahreserzeugung, kWh
+
+void snb_blank() {
+    webSend("{s}&nbsp;{m}&nbsp;{e}");
+}
+
+void snb_rows() {
+ //   float power = smlGet(1);
+    float ein  = smlGet(2);
+    float eout = smlGet(3);
+    float tv = ein  - sml_dval;
+    float mv = ein  - sml_mval;
+    float yv = ein  - sml_yval;
+    float te = eout - sml_dval2;
+    float me = eout - sml_mval2;
+    float ye = eout - sml_yval2;
+
+    sprintf(sml_buf, "{s} Spannung{m}%.0f V{e}", smlGet(5)); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Strom{m}%.2f A{e}",  smlGet(4)); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Frequenz{m}%.2f Hz{e}", smlGet(6)); webSend(sml_buf);
+
+    uiSep();
+
+    sprintf(sml_buf, "{s}Leistung (an Marstek Akku){m}%.0f W{e}", es_cpwr); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Tagesverbrauch{m}%.2f kWh{e}",  tv); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatsverbrauch{m}%.2f kWh{e}", mv); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Jahresverbrauch{m}%.2f kWh{e}", yv); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Tageseinspeisung{m}%.2f kWh{e}",  te); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatseinspeisung{m}%.2f kWh{e}", me); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Jahreseinspeisung{m}%.2f kWh{e}", ye); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Aktuell Verbrauch:{m}%.2f Watt{e}",   smlGet(1) + pv_power); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Aktuell Netzbezug:{m}%.2f Watt{e}",   smlGet(1)); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Aktuell PV Leistung:{m}%.2f Watt{e}", pv_power);   webSend(sml_buf);
+
+    snb_blank();
+    sprintf(sml_buf, "{s}Tagesverbrauch (Gesamt):{m}%.2f kWh{e}", tv + pv_day - te);  webSend(sml_buf);
+    sprintf(sml_buf, "{s}Tagesverbrauch (Bezug) :{m}%.2f kWh{e}", tv);       webSend(sml_buf);
+    sprintf(sml_buf, "{s}Tagesverbrauch (Solar) :{m}%.2f kWh{e}", pv_day - te); webSend(sml_buf);
+
+    snb_blank();
+    sprintf(sml_buf, "{s}Tageserzeugung (Solar) :{m}%.2f kWh{e}", pv_day); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Tageseinspeisung:{m}%.2f kWh{e}", te);             webSend(sml_buf);
+
+    snb_blank();
+    sprintf(sml_buf, "{s}Monatsverbrauch (Gesamt):{m}%.2f kWh{e}", mv + (pv_month - me));  webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatsverbrauch (Bezug) :{m}%.2f kWh{e}", mv);       webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatsverbrauch (Solar) :{m}%.2f kWh{e}", pv_month - me); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatserzeugung:{m}%.2f kWh{e}", pv_month);          webSend(sml_buf);
+    sprintf(sml_buf, "{s}Monatseinspeisung:{m}%.2f kWh{e}", me);             webSend(sml_buf);
+
+    snb_blank();
+    sprintf(sml_buf, "{s}Gefrierschrank:{m}%.2f Watt{e}", froster);  webSend(sml_buf);
+    sprintf(sml_buf, "{s}Kühlschrank:{m}%.2f Watt{e}",    froster2); webSend(sml_buf);
+
+    snb_blank();
+
+    sprintf(sml_buf, "{s}Free Heap{m}%.1f KB{e}", (float)tasm_heap / 1024.0); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Max Block{m}%.1f KB{e}", (float)tasm_maxblock / 1024.0); webSend(sml_buf);
+    sprintf(sml_buf, "{s}Heap Frag{m}%d %%{e}", tasm_frag); webSend(sml_buf);
+    uiSep();
+}
