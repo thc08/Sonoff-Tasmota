@@ -1,0 +1,185 @@
+name: SNB Quelle erzeugen (Ottelo + Einhaengen)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  erzeugen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fork holen
+        uses: actions/checkout@v4
+
+      - name: Ottelos Repo holen
+        run: |
+          git clone --depth 1 https://github.com/ottelo9/tasmota-sml-script ottelo
+          git -C ottelo log -1 --format='Ottelo-Commit: %H (%cd)' | tee ottelo_commit.txt
+
+      - name: SNB-Zusatz anlegen
+        run: |
+          mkdir -p snb_out
+          cat > snb_out/snb_extra.tc <<'EXTRA_EOF'
+          // snb_extra.tc - SNB-Zusatz, wird von snb_inject.py in Ottelos Hauptdatei eingehaengt.
+          // Wird einmal pro Sekunde aus Ottelos EverySecond() aufgerufen (erste Zeile dort).
+          // Sendet die Netzleistung an die anderen Geraete (dort: "global float power;").
+          int snb_logcnt = 0;
+
+          void snb_every_second() {
+              float pw = smlGet(1);
+              udpSend("power", pw);
+              snb_logcnt++;
+              if (snb_logcnt >= 10) {
+                  snb_logcnt = 0;
+                  addLog("snb: sende power=%.0f", pw);
+              }
+          }
+          EXTRA_EOF
+
+      - name: Einhaengen
+        run: |
+          cat > snb_inject.py <<'PY_EOF'
+          #!/usr/bin/env python3
+          # snb_inject.py - haengt den SNB-Zusatz in Ottelos aktuelle Hauptdatei ein.
+          # Ottelos Datei wird im Repo NICHT veraendert: das Skript liest sie frisch von GitHub,
+          # fuegt an festen Ankern Zeilen ein und schreibt das Ergebnis nach snb_out/snb_main.tc.
+          # Findet es einen Anker nicht (weil Ottelo seinen Code umgebaut hat), bricht es mit
+          # einer klaren Meldung ab, statt eine falsche Datei zu erzeugen.
+          import os, sys, glob, shutil
+
+          OTTELO = os.environ.get("OTTELO_DIR", "ottelo")
+          HAUPT = "sml_chart_eco_shelly.tc"
+          AUS = "snb_out"
+          EIGENE = "meine-tc/snb"      # hier liegt snb_display.tc
+
+          # Zeilen in WebCall(), die entfallen (die SNB-Anzeige liefert diese Werte selbst).
+          # Eine fehlende Zeile ist kein Fehler: dann hat Ottelo sie selbst entfernt.
+          WEBCALL_ENTFERNEN = [
+              "sml_chart_render_totals();",
+              "sml_chart_pv_render_totals();",
+              "esRows();",
+              "mbRows();",
+              "swRows();",
+              "uiSep();",
+          ]
+          WEBCALL_NACH = "sml_phase_rows();"   # hinter dieser Zeile kommt snb_rows()
+
+          fehler = []
+          bericht = []
+
+          def finde_haupt():
+              treffer = glob.glob(os.path.join(OTTELO, "**", HAUPT), recursive=True)
+              if not treffer:
+                  sys.exit("FEHLER: %s nicht in %s gefunden" % (HAUPT, OTTELO))
+              bericht.append("Quelle: %s" % treffer[0])
+              try:
+                  bericht.append(open("ottelo_commit.txt", encoding="utf-8").read().strip())
+              except OSError:
+                  pass
+              return treffer[0]
+
+          def funktion_bereich(zeilen, kopf):
+              """Index der Kopfzeile und der Zeile mit der schliessenden Klammer."""
+              start = None
+              for i, z in enumerate(zeilen):
+                  if z.strip().startswith(kopf):
+                      start = i
+                      break
+              if start is None:
+                  return None, None
+              tiefe = 0
+              gesehen = False
+              for i in range(start, len(zeilen)):
+                  for ch in zeilen[i]:
+                      if ch == "{":
+                          tiefe += 1
+                          gesehen = True
+                      elif ch == "}":
+                          tiefe -= 1
+                  if gesehen and tiefe == 0:
+                      return start, i
+              return start, None
+
+          def main():
+              pfad = finde_haupt()
+              zeilen = open(pfad, encoding="utf-8").read().split("\n")
+
+              # 1) EverySecond(): am Anfang unseren Aufruf einfuegen
+              s, e = funktion_bereich(zeilen, "void EverySecond()")
+              if s is None or e is None:
+                  fehler.append("Anker 'void EverySecond()' nicht gefunden")
+              else:
+                  zeilen.insert(s + 1, "    snb_every_second();            // SNB-Zusatz (snb_inject.py)")
+                  bericht.append("EverySecond(): snb_every_second() eingehaengt")
+
+              # 2) WebCall(): Zeilen entfernen, snb_rows() einfuegen
+              s, e = funktion_bereich(zeilen, "void WebCall()")
+              if s is None or e is None:
+                  fehler.append("Anker 'void WebCall()' nicht gefunden")
+              else:
+                  neu = []
+                  eingefuegt = False
+                  for i in range(s, e + 1):
+                      t = zeilen[i].strip()
+                      if t in WEBCALL_ENTFERNEN:
+                          bericht.append("WebCall(): Zeile entfernt: %s" % t)
+                          continue
+                      neu.append(zeilen[i])
+                      if t == WEBCALL_NACH and not eingefuegt:
+                          neu.append("    snb_rows();                    // SNB-Anzeige (snb_inject.py)")
+                          eingefuegt = True
+                  if not eingefuegt:
+                      fehler.append("Anker '%s' in WebCall() nicht gefunden" % WEBCALL_NACH)
+                  else:
+                      bericht.append("WebCall(): snb_rows() hinter %s eingehaengt" % WEBCALL_NACH)
+                      zeilen[s:e + 1] = neu
+
+              # 3) Includes: unsere beiden Dateien direkt vor dem ersten Callback einhaengen
+              for i, z in enumerate(zeilen):
+                  if z.strip().startswith("void Every100ms()"):
+                      zeilen[i:i] = ['#include "snb_display.tc"', '#include "snb_extra.tc"', ""]
+                      bericht.append("Includes snb_display.tc und snb_extra.tc eingehaengt")
+                      break
+              else:
+                  fehler.append("Anker 'void Every100ms()' nicht gefunden (Includes)")
+
+              if fehler:
+                  print("ABBRUCH, Ottelos Datei hat sich geaendert:")
+                  for f in fehler:
+                      print("  - " + f)
+                  sys.exit(1)
+
+              kopf = [
+                  "// snb_main.tc - ERZEUGT von snb_inject.py, bitte nicht von Hand aendern.",
+                  "// Basis: Ottelos %s, mit eingehaengtem SNB-Zusatz (snb_display.tc, snb_extra.tc)." % HAUPT,
+              ]
+              os.makedirs(AUS, exist_ok=True)
+              with open(os.path.join(AUS, "snb_main.tc"), "w", encoding="utf-8") as f:
+                  f.write("\n".join(kopf + zeilen))
+
+              # eigene Dateien daneben legen, damit der Download alles enthaelt
+              q = os.path.join(EIGENE, "snb_display.tc")
+              if not os.path.exists(q):
+                  sys.exit("FEHLER: %s fehlt im Fork" % q)
+              shutil.copy(q, os.path.join(AUS, "snb_display.tc"))
+              if not os.path.exists(os.path.join(AUS, "snb_extra.tc")):
+                  sys.exit("FEHLER: snb_extra.tc fehlt")
+
+              with open(os.path.join(AUS, "BERICHT.txt"), "w", encoding="utf-8") as f:
+                  f.write("\n".join(bericht) + "\n")
+              print("\n".join(bericht))
+
+          main()
+          PY_EOF
+          python3 snb_inject.py
+
+      - name: Datum merken
+        if: always()
+        run: echo "DATUM=$(date +%Y-%m-%d_%H%M)" >> "$GITHUB_ENV"
+
+      - name: Ergebnis bereitstellen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snb-quelle-${{ env.DATUM }}
+          if-no-files-found: error
+          path: snb_out/
