@@ -2,10 +2,51 @@ name: SNB Quelle erzeugen (Ottelo + Einhaengen)
 
 on:
   workflow_dispatch:
+    inputs:
+      emulator:
+        description: 'Emulator: mit (EcoTracker/Shelly) oder ohne (Winter, keine Akkus)'
+        required: true
+        default: 'mit'
+        type: choice
+        options:
+          - mit
+          - ohne
+      emu_liste:
+        description: 'Nur bei "mit": Emulatoren fuer esInit, z.B. 2,3 (leer = Ottelos Standard)'
+        required: false
+        default: ''
+        type: string
+      emu_schalter:
+        description: 'Nur bei "mit": Taster Emulator An/Aus in der Webanzeige einbauen?'
+        required: true
+        default: true
+        type: boolean
+      ohne_modbus:
+        description: 'Modbus-Teil (sml_modbus_common.tc) entfernen?'
+        required: true
+        default: true
+        type: boolean
+      ohne_pvschalter:
+        description: 'PV-Schalter (pv_switch_common.tc) entfernen?'
+        required: true
+        default: true
+        type: boolean
+      udp_timeout:
+        description: 'Sekunden, nach denen der Emulator-Port ohne Paket zurueckgesetzt wird (0 = nie, Standard 3600)'
+        required: false
+        default: '3600'
+        type: string
 
 jobs:
   erzeugen:
     runs-on: ubuntu-latest
+    env:
+      EMULATOR: ${{ inputs.emulator }}
+      ES_LISTE: ${{ inputs.emu_liste }}
+      UDP_TIMEOUT: ${{ inputs.udp_timeout }}
+      EMU_SCHALTER: ${{ inputs.emu_schalter }}
+      OHNE_MODBUS: ${{ inputs.ohne_modbus }}
+      OHNE_PVSCHALTER: ${{ inputs.ohne_pvschalter }}
     steps:
       - name: Fork holen
         uses: actions/checkout@v4
@@ -17,14 +58,30 @@ jobs:
 
       - name: SNB-Zusatz anlegen
         run: |
+          UDP_TO="${UDP_TIMEOUT:-3600}"
+          case "$UDP_TO" in
+            ''|*[!0-9]*) echo "udp_timeout muss eine ganze Zahl sein"; exit 1 ;;
+          esac
           mkdir -p snb_out
           cat > snb_out/snb_extra.tc <<'EXTRA_EOF'
           // snb_extra.tc - SNB-Zusatz, wird von snb_inject.py in Ottelos Hauptdatei eingehaengt.
           // Wird einmal pro Sekunde aus Ottelos EverySecond() aufgerufen (erste Zeile dort).
           // Sendet die Netzleistung an die anderen Geraete (dort: "global float power;").
+
+          // Port des Emulators (2220): ohne Akkus kommt nie ein Paket, der Treiber setzt den Port
+          // sonst alle 60 Sekunden zurueck und schreibt "UDP port ... rx timeout" ins Log.
+          // Sekunden bis zum Zuruecksetzen; 0 = Ueberwachung aus. Ein Wert ungleich 0 bleibt auch
+          // erhalten, wenn der Port spaeter erneut geoeffnet wird.
+          #define SNB_UDP_TIMEOUT __UDP_TIMEOUT__
+
           int snb_logcnt = 0;
+          int snb_udp_done = 0;
 
           void snb_every_second() {
+              if (snb_udp_done == 0) {
+                  snb_udp_done = 1;
+                  int r = udp(8, 1, SNB_UDP_TIMEOUT);
+              }
               float pw = smlGet(1);
               udpSend("power", pw);
               snb_logcnt++;
@@ -34,6 +91,62 @@ jobs:
               }
           }
           EXTRA_EOF
+          sed -i "s/__UDP_TIMEOUT__/$UDP_TO/" snb_out/snb_extra.tc
+          if [ "$EMULATOR" != "ohne" ] && [ "$EMU_SCHALTER" = "true" ]; then
+            cat >> snb_out/snb_extra.tc <<'SCHALTER_EOF'
+
+          // ---- Emulator-Schalter (An/Aus in der Webanzeige) ----
+          // Aus: Ottelos esPoll(), esTick() usw. werden nicht mehr aufgerufen, der Emulator antwortet nicht
+          // und der Treiber setzt den UDP-Port nicht mehr zurueck (kein Log mehr ohne Akkus).
+          // Der Zustand steht in /snb_emu.cfg und bleibt nach einem Neustart erhalten (Standard: an).
+          int snb_emu = 1;
+          watch int snb_b_emu = 0;
+          char snb_lbl[32];
+
+          void snb_emu_save() {
+              char b[4];
+              sprintf(b, "%d", snb_emu);
+              int f = fileOpen("/snb_emu.cfg", w);
+              if (f >= 0) {
+                  fileWrite(f, b, strlen(b));
+                  fileClose(f);
+              }
+          }
+
+          void snb_emu_load() {
+              char b[8];
+              int f = fileOpen("/snb_emu.cfg", 0);
+              if (f >= 0) {
+                  int n = fileRead(f, b, 7);
+                  fileClose(f);
+                  if (n > 0) {
+                      b[n] = 0;
+                      if (b[0] == '0') snb_emu = 0; else snb_emu = 1;
+                  }
+              }
+          }
+
+          void snb_emu_toggle() {
+              if (snb_emu == 1) snb_emu = 0; else snb_emu = 1;
+              snb_emu_save();
+              if (snb_emu == 1) addLog("snb: Emulator an"); else addLog("snb: Emulator aus");
+          }
+
+          // Taster in der Webanzeige (steht am Ende von Ottelos WebCall)
+          void snb_emu_button() {
+              if (snb_b_emu != 0) {
+                  snb_b_emu = 0;
+                  snb_emu_toggle();
+              }
+              webSend("</table>");
+              if (snb_emu == 1) strcpy(snb_lbl, "Emulator An"); else strcpy(snb_lbl, "Emulator Aus");
+              webButtonV(snb_b_emu, snb_lbl);
+              webSend("{t}");
+          }
+          SCHALTER_EOF
+            echo "Emulator-Schalter eingebaut"
+          fi
+          echo "UDP-Zeitueberschreitung: $UDP_TO s"
 
       - name: Einhaengen
         run: |
@@ -44,10 +157,21 @@ jobs:
           # fuegt an festen Ankern Zeilen ein und schreibt das Ergebnis nach snb_out/snb_main.tc.
           # Findet es einen Anker nicht (weil Ottelo seinen Code umgebaut hat), bricht es mit
           # einer klaren Meldung ab, statt eine falsche Datei zu erzeugen.
-          import os, sys, glob, shutil
+          #
+          # Umgebungsvariablen:
+          #   HAUPT     Ottelos Hauptdatei: sml_chart_eco_shelly.tc (mit Emulator) oder
+          #             sml_chart.tc (gleiche Charts, OHNE Emulator)
+          #   ES_LISTE  nur mit Emulator: Argumente fuer esInit(...), z.B. "2,3". Leer = Ottelos Liste.
+          #   EMU_SCHALTER "true": Emulator-Aufrufe mit "snb_emu" absichern und einen Taster einbauen
+          #   OHNE_MODBUS / OHNE_PVSCHALTER  "true": Include und alle Aufrufe der Komponente entfernen
+          import os, re, sys, glob, shutil
 
           OTTELO = os.environ.get("OTTELO_DIR", "ottelo")
-          HAUPT = "sml_chart_eco_shelly.tc"
+          HAUPT = os.environ.get("HAUPT", "sml_chart_eco_shelly.tc")
+          ES_LISTE = os.environ.get("ES_LISTE", "").strip()
+          EMU_SCHALTER = os.environ.get("EMU_SCHALTER", "") == "true"
+          OHNE_MODBUS = os.environ.get("OHNE_MODBUS", "") == "true"
+          OHNE_PVSCHALTER = os.environ.get("OHNE_PVSCHALTER", "") == "true"
           AUS = "snb_out"
           EIGENE = "meine-tc/snb"      # hier liegt snb_display.tc
 
@@ -99,16 +223,89 @@ jobs:
                       return start, i
               return start, None
 
+          def entferne(zeilen, name, muster, includes):
+              """Entfernt die Includes und alle Aufruf-Zeilen einer Komponente aus der Hauptdatei."""
+              rx = re.compile(muster)
+              neu = []
+              gestrichen = 0
+              for z in zeilen:
+                  t = z.strip()
+                  if t.startswith("#include") and any(('"%s"' % n) in t for n in includes):
+                      bericht.append("%s: Include entfernt: %s" % (name, t))
+                      continue
+                  if (rx.search(t) and not t.startswith("//")
+                          and not re.match(r"^(void|int|float|char)\b", t)):
+                      j = len(neu) - 1
+                      while j >= 0 and not neu[j].strip():
+                          j -= 1
+                      if j >= 0 and (re.match(r"^(if|else if|for|while)\b.*\)\s*$", neu[j].strip())
+                                     or re.match(r"^else\s*$", neu[j].strip())):
+                          fehler.append("%s: Zeile '%s' haengt an einer Bedingung ohne Klammern" % (name, t))
+                      bericht.append("%s: Zeile entfernt: %s" % (name, t))
+                      gestrichen += 1
+                      continue
+                  neu.append(z)
+              if gestrichen == 0:
+                  bericht.append("%s: keine Aufrufe gefunden (hat Ottelo sie schon entfernt?)" % name)
+              return neu
+
+          def wickle_emulator(zeilen):
+              """Sichert alle Aufrufe der Emulator-Funktionen (es...) mit der Variable snb_emu ab."""
+              rx_stmt = re.compile(r"^(\s*)(es[A-Z]\w*)\((.*)\);(\s*//.*)?\s*$")
+              rx_cond = re.compile(r"\bif\s*\(\s*(es[A-Z]\w*\()")
+              neu = []
+              for z in zeilen:
+                  t = z.strip()
+                  if t.startswith("//") or "esInit(" in t:
+                      neu.append(z)
+                      continue
+                  m = rx_stmt.match(z)
+                  if m:
+                      z2 = "%sif (snb_emu) %s(%s);%s" % (m.group(1), m.group(2), m.group(3), m.group(4) or "")
+                      bericht.append("Schalter: %s -> %s" % (t, z2.strip()))
+                      neu.append(z2)
+                  elif rx_cond.search(z):
+                      z2 = rx_cond.sub(lambda mm: "if (snb_emu && " + mm.group(1), z, count=1)
+                      bericht.append("Schalter: %s -> %s" % (t, z2.strip()))
+                      neu.append(z2)
+                  else:
+                      neu.append(z)
+              return neu
+
           def main():
               pfad = finde_haupt()
               zeilen = open(pfad, encoding="utf-8").read().split("\n")
+              text = "\n".join(zeilen)
+              hat_emu = "esInit(" in text
+              bericht.append("Basis: %s (Emulator im Code: %s)" % (HAUPT, "ja" if hat_emu else "nein"))
+
+              # 0) Emulatorliste anpassen (nur wenn die Datei einen Emulator enthaelt)
+              if ES_LISTE:
+                  if not hat_emu:
+                      fehler.append("ES_LISTE gesetzt, aber %s enthaelt kein esInit()" % HAUPT)
+                  else:
+                      neu_text, n = re.subn(r"esInit\([^)]*\)", "esInit(%s)" % ES_LISTE, text, count=1)
+                      if n != 1:
+                          fehler.append("esInit(...) nicht ersetzbar")
+                      else:
+                          zeilen = neu_text.split("\n")
+                          bericht.append("esInit(%s) gesetzt (Ottelos Liste ersetzt)" % ES_LISTE)
+
+              # 0b) Komponenten entfernen, die nicht gebraucht werden
+              if OHNE_MODBUS:
+                  zeilen = entferne(zeilen, "Modbus", r"\bmb[A-Z]\w*\s*\(", ["sml_modbus_common.tc"])
+              if OHNE_PVSCHALTER:
+                  zeilen = entferne(zeilen, "PV-Schalter", r"\bsw[A-Z]\w*\s*\(", ["pv_switch_common.tc"])
 
               # 1) EverySecond(): am Anfang unseren Aufruf einfuegen
               s, e = funktion_bereich(zeilen, "void EverySecond()")
               if s is None or e is None:
                   fehler.append("Anker 'void EverySecond()' nicht gefunden")
               else:
+                  # zuerst den Aufruf in der Funktion, dann die Includes direkt davor
                   zeilen.insert(s + 1, "    snb_every_second();            // SNB-Zusatz (snb_inject.py)")
+                  zeilen[s:s] = ['#include "snb_display.tc"', '#include "snb_extra.tc"', ""]
+                  bericht.append("Includes snb_display.tc und snb_extra.tc vor EverySecond() eingehaengt")
                   bericht.append("EverySecond(): snb_every_second() eingehaengt")
 
               # 2) WebCall(): Zeilen entfernen, snb_rows() einfuegen
@@ -133,14 +330,30 @@ jobs:
                       bericht.append("WebCall(): snb_rows() hinter %s eingehaengt" % WEBCALL_NACH)
                       zeilen[s:e + 1] = neu
 
-              # 3) Includes: unsere beiden Dateien direkt vor dem ersten Callback einhaengen
-              for i, z in enumerate(zeilen):
-                  if z.strip().startswith("void Every100ms()"):
-                      zeilen[i:i] = ['#include "snb_display.tc"', '#include "snb_extra.tc"', ""]
-                      bericht.append("Includes snb_display.tc und snb_extra.tc eingehaengt")
-                      break
-              else:
-                  fehler.append("Anker 'void Every100ms()' nicht gefunden (Includes)")
+              # 3) Emulator-Schalter: Aufrufe absichern, Taster ans Ende von WebCall, Laden in main()
+              if EMU_SCHALTER and hat_emu and not fehler:
+                  zeilen = wickle_emulator(zeilen)
+                  s, e = funktion_bereich(zeilen, "void WebCall()")
+                  if s is None or e is None:
+                      fehler.append("WebCall() fuer den Taster nicht gefunden")
+                  else:
+                      zeilen.insert(e, "    snb_emu_button();              // Emulator-Schalter (snb_inject.py)")
+                      bericht.append("WebCall(): snb_emu_button() am Ende eingehaengt")
+                  s, e = funktion_bereich(zeilen, "int main()")
+                  if s is None or e is None:
+                      fehler.append("Anker 'int main()' nicht gefunden (Emulator-Schalter)")
+                  else:
+                      zeilen.insert(s + 1, "    snb_emu_load();                // Emulator-Schalter (snb_inject.py)")
+                      bericht.append("main(): snb_emu_load() eingehaengt")
+              elif EMU_SCHALTER and not hat_emu:
+                  bericht.append("Emulator-Schalter: uebersprungen (die Datei enthaelt keinen Emulator)")
+
+              for nm, rxs, an in (("Modbus", r"\bmb[A-Z]\w*\s*\(", OHNE_MODBUS),
+                                  ("PV-Schalter", r"\bsw[A-Z]\w*\s*\(", OHNE_PVSCHALTER)):
+                  if an:
+                      for i, z in enumerate(zeilen):
+                          if re.search(rxs, z) and not z.strip().startswith("//"):
+                              bericht.append("WARNUNG %s: Zeile %d enthaelt noch einen Aufruf: %s" % (nm, i + 1, z.strip()))
 
               if fehler:
                   print("ABBRUCH, Ottelos Datei hat sich geaendert:")
@@ -170,6 +383,13 @@ jobs:
 
           main()
           PY_EOF
+          if [ "$EMULATOR" = "ohne" ]; then
+            export HAUPT=sml_chart.tc
+            export ES_LISTE=
+          else
+            export HAUPT=sml_chart_eco_shelly.tc
+          fi
+          echo "Emulator: $EMULATOR, Basis: $HAUPT, Liste: ${ES_LISTE:-Standard}"
           python3 snb_inject.py
 
       - name: Datum merken
@@ -180,6 +400,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: snb-quelle-${{ env.DATUM }}
+          name: snb-quelle-${{ env.EMULATOR }}-${{ env.DATUM }}
           if-no-files-found: error
           path: snb_out/
