@@ -31,11 +31,18 @@ public:
 	}
 
   bool isChunked(void) const { return _chunked; }
+
+  // Issue #25321: single owner of the terminal chunk. The core (tasmota/Arduino gcc153)
+  // sends it as one checked 5-byte write and clears _chunked (#25320).
+  void endChunked(void) {
+    if (_chunked) { sendContent(emptyString); }
+  }
 };
 #endif // ESP8266
 
 #ifdef ESP32
 #include <WebServer.h>
+#include "libb64/cencode.h"
 
 // USE_HTTP_KEEPALIVE: per-handler opt-in HTTP/1.1 keep-alive on Tasmota's
 // main WebServer. Defaults ON for ESP32. Compile-out by adding
@@ -102,15 +109,25 @@ public:
 // polls (Jackery Homepower 2000 Ultra and friends). Yielding at the first
 // knock would tear that socket down between every pair of polls as soon as a
 // browser sits on the Tasmota UI, which is legal HTTP but hands a reconnect to
-// exactly the firmware that dislikes them. One second protects a tight
+// exactly the firmware that dislikes them. A short pause protects a tight
 // request/response conversation while capping how long the browser waits.
 // Closing a persistent connection between two requests is explicitly allowed
 // by HTTP/1.1; a well-behaved client reconnects.
+//
+// ⚠️ 200 ms, not 1000 ms (changed 2026-12-15): a Solakon ONE in EcoTracker
+// mode asks /v1/json over its kept-alive connection so often that the pause
+// between two requests almost never reaches one second -- with 1000 ms the
+// idle bound never tripped and the browser stayed out (ottelo9/tasmota-sml-images
+// #77; one drop in the log). With 200 ms the web UI came back and the release
+// ran continuously (other=24 -> 57 in 5 minutes, measured on the device). The
+// storage systems this protects poll every 1-9 s, so they are unaffected: their
+// connection has been idle for far more than 200 ms whenever a browser knocks.
+// A peer that polls with pauses below 200 ms would still lock the browser out.
 #ifndef TC_KEEPALIVE_MAX_IDLE
 #define TC_KEEPALIVE_MAX_IDLE 30000
 #endif
 #ifndef TC_KEEPALIVE_YIELD_AFTER
-#define TC_KEEPALIVE_YIELD_AFTER 1000
+#define TC_KEEPALIVE_YIELD_AFTER 200
 #endif
 
 class TasmotaWebServer : public WebServer
@@ -124,6 +141,51 @@ public:
 	}
 
   bool isChunked(void) const { return _chunked; }
+
+  // Issue #25321: single owner of the terminal chunk, sent in one write.
+  // _chunked is cleared first so the core _finalizeResponse() does not resend it.
+  void endChunked(void) {
+    if (!_chunked) { return; }
+    _chunked = false;
+    if (_currentMethod == HTTP_HEAD) { return; }
+    const char *p = "0\r\n\r\n";
+    size_t len = 5;
+    while (len > 0) {
+      size_t n = _currentClient.write((const uint8_t*)p, len);
+      if ((n == 0) || (n > len)) {
+        _currentClient.stop();                         // incomplete response
+        return;
+      }
+      p += n;
+      len -= n;
+    }
+  }
+
+  // Basic authentication only. These hide WebServer::authenticate() and
+  // WebServer::requestAuthentication(), which also implement Digest auth.
+  // Since Arduino 3.3.12-1 Digest auth links HMAC-SHA256 and SHA-512 code (~7 KB flash)
+  // even when only Basic auth is used.
+  bool authenticate(const char *username, const char *password) {
+    String auth = header(F("Authorization"));
+    if (!auth.startsWith(F("Basic "))) { return false; }
+    auth.remove(0, 6);
+    auth.trim();
+
+    String credentials = username;
+    credentials += ':';
+    credentials += password;
+    char *encoded = (char*)malloc(base64_encode_expected_len(credentials.length()) + 1);
+    if (encoded == nullptr) { return false; }
+    base64_encode_chars(credentials.c_str(), credentials.length(), encoded);
+    bool ok = auth.equalsConstantTime(encoded);
+    free(encoded);
+    return ok;
+  }
+
+  void requestAuthentication(void) {
+    sendHeader(F("WWW-Authenticate"), F("Basic realm=\"Login Required\""));
+    send(401, "text/html", "");
+  }
 
   // True only while the current request has a live multipart UPLOAD context.
   // The Arduino-ESP32 WebServer routes a RAW (non-multipart) POST body to the

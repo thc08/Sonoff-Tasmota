@@ -2426,6 +2426,7 @@ void process() {
 | Funktion                             | Beschreibung                          |
 |--------------------------------------|---------------------------------------|
 | `pinMode(int pin, int mode)`         | Pin-Modus setzen (1=INPUT, 3=OUTPUT, 5=INPUT_PULLUP, 9=INPUT_PULLDOWN) |
+| `pinMode(int pin, 256 + flags)`      | **Nur Pad-Flags (ESP32)**: der Pin behaelt seine Funktion (UART-TX, PWM, GPIO), nur die elektrischen Flags aendern sich. `flags`: 1 = Open-Drain, 2 = Pull-up, 4 = Pull-down, addiert; der Wert ist der vollstaendige Satz, `256` schaltet also alle drei ab. Fuer einen Halbduplex-Bus: `h = serialBegin(rx, tx, baud, 3, 64); pinMode(tx, 257);` macht den UART-TX Open-Drain (RX und TX an einer Leitung mit einem externen Pull-up; RX liest dann auch die eigenen Bytes). `serialClose` stellt das TX-Pad wieder her. Auf einem UART-Pin **nicht** `pinMode(pin, 0x13)` (Arduino OUTPUT_OPEN_DRAIN) benutzen: das holt den Pin als GPIO zurueck und loest den UART. |
 | `digitalWrite(int pin, int value)`   | HIGH(1) oder LOW(0) schreiben         |
 | `int digitalRead(int pin)`           | Pin-Zustand lesen                     |
 | `int analogRead(int pin)`            | Analogwert lesen (0–4095)             |
@@ -3490,11 +3491,12 @@ if (r != 0) { char m[64]; cfgErrText(r, m); addLog(m); }    // r < 0 = CFG_E_*, 
 | Aufruf | Bedeutung |
 |---|---|
 | `int cfgGet(Pfad, Schluessel, wert, vmax)` | Wert zu `Schluessel`, ohne Typpruefung. `0` = ok, `< 0` = Fehler |
-| `int cfgGetT(Pfad, Schluessel, Typ, wert, vmax)` | dasselbe, der Wert muss zu `Typ` passen (`"IP4"`, `"FTP-DIR"`) |
+| `int cfgGetT(Pfad, Schluessel, Typ, wert, vmax)` | dasselbe, der Wert muss zu `Typ` passen: `"IP4"`, `"IP6"`, `"HOST"`, `"ADDR"` (eins der drei), `"PORT"` (1..65535), `"FTP-DIR"` |
+| `cfgMaxSize(n)` | eine Datei ueber `n` Byte vor dem Lesen ablehnen (Fehler `-11`); `0` = keine Grenze (Vorgabe) |
 | `int cfgErrLine()` | Zeilennummer (1 = erste) des letzten Fehlers, `0` = keine |
 | `cfgErrText(code, out[])` | Fehlertext zu einem Code, mit Zeilennummer |
 
-Dateiformat: Zeilen mit `// Kommentar`, `SCHLUESSEL=Wert`, optional `SCHLUESSEL[TYP]=Wert`, ein Wert mit Leerzeichen in `"..."` (`""` darin ist ein Anfuehrungszeichen). Der Schluessel steht in Spalte 0; Schluessel ignorieren die Gross-/Kleinschreibung bei ASCII; eine Zeile hat hoechstens 255 Zeichen und muss gueltiges UTF-8 sein; von einem doppelten Schluessel zaehlt der erste. **Bei jedem Aufruf wird die ganze Datei geprueft**, eine kaputte Zeile irgendwo ist also ein Fehler. Es gilt der Typ, den das Programm nennt; ein abweichendes `[TYP]`-Etikett in der Datei ist `CFG_E_LABEL` (die Datei kann die Pruefung verschaerfen, nie abschalten). Fehlercodes: `-1` keine Datei, `-2` Zeile zu lang, `-3` Anfuehrungszeichen, `-4` Schluessel fehlt, `-5` Wert passt nicht zum Typ, `-6` Etikett weicht ab, `-7` Syntax, `-8` Puffer zu klein, `-9` unbekannter Typ, `-10` kein UTF-8. Selbsttest: `examples/cfg_test.tc` (46 Faelle).
+Dateiformat: Zeilen mit `// Kommentar`, `SCHLUESSEL=Wert`, optional `SCHLUESSEL[TYP]=Wert`, ein Wert mit Leerzeichen in `"..."` (`""` darin ist ein Anfuehrungszeichen). Der Schluessel steht in Spalte 0; Schluessel ignorieren die Gross-/Kleinschreibung bei ASCII; eine Zeile hat hoechstens 255 Zeichen und muss gueltiges UTF-8 sein; von einem doppelten Schluessel zaehlt der erste. **Bei jedem Aufruf wird die ganze Datei geprueft**, eine kaputte Zeile irgendwo ist also ein Fehler. Es gilt der Typ, den das Programm nennt; ein abweichendes `[TYP]`-Etikett in der Datei ist `CFG_E_LABEL` (die Datei kann die Pruefung verschaerfen, nie abschalten). Fehlercodes: `-1` keine Datei, `-2` Zeile zu lang, `-3` Anfuehrungszeichen, `-4` Schluessel fehlt, `-5` Wert passt nicht zum Typ, `-6` Etikett weicht ab, `-7` Syntax, `-8` Puffer zu klein, `-9` unbekannter Typ, `-10` kein UTF-8, `-11` Datei groesser als `cfgMaxSize()` erlaubt. `HOST` folgt RFC 1123 (Teile aus Buchstaben, Ziffern und `-`, kein Punkt am Ende, kein Unterstrich), der letzte Teil darf nicht nur aus Ziffern bestehen, `256.1.1.1` ist also kein Rechnername; `IP6` nimmt die Textform mit einem `::` und IPv4-Ende (`::ffff:1.2.3.4`), ohne Zone und ohne Klammern. Die Arbeitspuffer sind `byte[]` (zusammen 672 Byte, ein `char[]` braeuchte je Slot das Vierfache); `wert` bleibt `char[]`, ein `byte[]` geht auch (der Compiler warnt). Braucht Firmware 1.6.89. Selbsttest: `examples/cfg_test.tc` (140 Faelle).
 
 ### Raw-TLS-Client (HTTPS)
 
@@ -5739,6 +5741,27 @@ adressieren kann — und genau die benutzt ein proprietärer serieller Dienst fa
 | `int bleSppClose()` | Trennen |
 | `int bleGattDump(char mac[], int addrtype, char out[])` | Einmalig: verbinden, alle Dienste und Charakteristiken mit ihren Eigenschaften (`R`/`W`/`w`/`N`/`I`) als Text auflisten, trennen. Liefert die Textlänge |
 
+#### Rohe Werbung (Broadcast, ohne Verbindung) — ABI 36
+
+Statt zu verbinden, ein rohes BLE-Werbepaket *senden*. Das ist ein Sender, kein Client — damit lässt
+sich ein Beacon oder eine BLE-Fernbedienung nachbilden.
+
+| Signatur | Bedeutung |
+|---|---|
+| `int bleAdvRaw(byte addr[6], byte data[], int len, int ms)` | `data` (`len` ≤ 31 B rohe AD-Strukturen) als `ADV_NONCONN_IND` von der Zufallsadresse `addr` (höchstwertiges Byte zuerst) für `ms` ms (≤ 10000) senden. `ms = 0` oder `len = 0` stoppt. Liefert 1 |
+| `int bleAdvBusy()` | 1 solange das letzte `bleAdvRaw` noch sendet, sonst 0 |
+
+⚠️ **`BLEMode 1` ist nötig.** Tasmotas voreingestellte Dauersuche hält den Controller, und der
+Adresswechsel wird mit `BLE: bleAdvRaw failed rc=524` (HCI „command disallowed") abgelehnt. Einmal
+`BLEMode 1` (Suche nur auf Anfrage) setzen — ein Programm kann das selbst mit `tasmDefer("BLEMode 1")`
+in `main()`. Braucht `SetOption115 1` und eine `USE_TINYC_BLE`-Firmware.
+
+Mehrere Pakete mit `Every50ms()` + `bleAdvBusy()` nacheinander senden: den nächsten Schritt erst
+starten, wenn der vorige fertig ist. `examples/ble_lamp_replay.tc` spielt aufgezeichnete Tastendrücke
+zweier HF1630E-Deckenlampen-Fernbedienungen („HFKJ") ab (die Lampe prüft den Zähler nicht, ein
+aufgezeichneter Druck lässt sich beliebig oft wiederholen; jede Fernbedienung ist an ihre eigene Lampe
+gebunden).
+
 **Bei jedem unbekannten Gerät zuerst `bleGattDump()` laufen lassen.** Eine proprietäre UUID
 steht in keinem Datenblatt — man muss das Gerät fragen. `examples/ble_gatt_explore.tc`
 verpackt das in drei Konsolenkommandos (scannen → MAC wählen → auslesen).
@@ -6095,7 +6118,7 @@ Alle Befehle verwenden standardmaessig Slot 0, wenn keine Slot-Nummer angegeben 
 
 | Befehl                        | Beschreibung                                     |
 |-------------------------------|--------------------------------------------------|
-| `TinyC`                       | Status aller Slots anzeigen (JSON)               |
+| `TinyC`                       | Status aller Slots anzeigen (JSON). Je Slot ist `Size` das Programm in Bytes und `Ram` der RAM, den der Slot belegt (Slot-Struktur, RAM-Kopie des Programms, Stack, Globals, Konstanten, Heap; ein Programm, das aus dem Plugin-Flash laeuft, braucht keine Kopie; Frame-Caches zaehlen nicht mit). `Ram` steht auch in der Telemetrie (`TinyC`, `TinyC<n>`) und in der Statuszeile der Hauptseite |
 | `TinyCRun [slot] [/datei.tcb]`| Slot starten (optional Datei vorher laden)       |
 | `TinyCStop [slot]`            | Slot stoppen                                     |
 | `TinyCReset [slot]`           | Slot stoppen und zuruecksetzen                   |
@@ -6110,6 +6133,9 @@ Alle Befehle verwenden standardmaessig Slot 0, wenn keine Slot-Nummer angegeben 
 
 > ⚠️ **Ein Firmware-Flash tauscht die IDE NICHT mit aus.** Die Browser-IDE ist eine *Datei im Geraete-Dateisystem* (`/tinyc_ide.html.gz`) und nicht Teil des Firmware-Abbilds. Nach dem Flashen einer Version mit neuen Syscalls kennt die alte IDE diese nicht, und der Compiler meldet `Undefined function: <name>` — obwohl die Firmware es koennte. Nach jedem Firmware-Update, das neue Built-ins bringt, einmal **`TinyCIde`** in der Konsole aufrufen und die Browser-Seite hart neu laden.
 | `TinyC ?<abfrage>`            | Globale Variablen per Index abfragen (siehe unten)|
+| `TinyCChkpt`                  | Partitionstabelle anzeigen (nur ESP32). Es listet nur und packt (`p`); die Plugin-Partition `custom` legt der Treiber-Befehl **`chkpt a<n>`** an (z. B. `chkpt a2` = 128 KB), nicht `TinyCChkpt` |
+| `TinyCFlash [0\|1]`          | ESP32 mit Plugin-Partition (`custom`): wohin ein hochgeladenes `.tcb` geht. `0` (Vorgabe) = Dateisystem wie bisher. `1` = Plugin-Flash als Modultyp `xtcb`; der Lader fuehrt es dann direkt aus dem Flash aus (keine RAM-Kopie, spart die Programmgroesse im Heap; C3 etwa 5 % langsamer, S3 gleich). Gilt fuer `/tc_upload` (IDE, `tc_deploy`, curl) und die `/tc`-Seite; `/tc_upload?flash=0\|1` ueberstimmt es je Upload. Der Modulname ist der Dateiname ohne `.tcb`; der Kopf fasst 15 Zeichen, ein laengerer Name wird zu den ersten 10 Zeichen + `~` + 4 Hexziffern des CRC32 des ganzen Namens (`tcb2plug.py` macht dasselbe). Der Lader sucht immer zuerst im Plugin-Flash und bevorzugt eine abweichende Datei im Dateisystem (Groesse/CRC32). Gespeichert in `/tinyc.cfg` als `_toflash,1`. Die Partition entsteht jederzeit mit `chkpt a<n>` (n x 64 KB, hoechstens 8) und verschwindet mit `chkpt r` (formatiert das Flash-Dateisystem) |
+| `TinyCToFlash [slot]` / `TinyCToFs [slot]` | Programm eines Slots zwischen Dateisystem und Plugin-Flash (`xtcb`) verschieben, direkt auf dem Geraet: `ToFlash` schreibt die Datei (oder die RAM-Kopie des Slots) als `xtcb` und loescht die Datei, `ToFs` schreibt die Datei zurueck und entfernt das Modul. Der Slot wird vom neuen Ort geladen und wieder gestartet, wenn er gestartet war (auch ein Programm, dessen `main()` zurueckgekehrt ist und das nur auf Callbacks, Webseiten und Befehle antwortet). Antwort `Done` oder der Grund (`no room in plugin flash`, `bad file name`, ...). Die Slot-Zeilen auf `/tc` haben dasselbe als Knopf. |
 | `TinyCHeap`                   | Fragmentierung des INTERNEN Heaps (ESP32): frei, groesster Block, Zahl der Bloecke und Loecher und ein Groessenhistogramm beider (`heap_caps_walk`), dazu PSRAM. Der freie Heap allein verbirgt Fragmentierung; ein kleiner `largest` mit vielen kleinen `holes` ist die Krankheit |
 | `TinyCPsram [grenze]`         | ESP32 mit PSRAM: ab welcher Bytezahl `malloc()` ins PSRAM geht. Jeder PSRAM-Bau startet mit **512** (`TC_PSRAM_DEFAULT`; die Framework-Vorgabe 4096 laesst alles Kleinere im internen DRAM landen und zerstueckelt ihn). In `/tinyc.cfg` nur abgelegt, wenn es von der Bauvorgabe abweicht, beim Booten angewandt, bevor ein Slot laedt; `0` = Framework-Vorgabe 4096. DMA-Puffer und Task-Stapel bleiben ohnehin intern |
 
@@ -6132,7 +6158,7 @@ Die TinyC-Konsolenseite unter `/tc` zeigt eine kompakte Uebersicht aller Slots:
 - **A-Button**: schaltet Auto-Ausfuehrung beim Booten um (gruen = aktiviert). Wird sofort in `/tinyc.cfg` gespeichert
 - **Programm laden**: Dateiauswahl mit Slot-Dropdown um beliebige `.tcb`-Datei in beliebigen Slot zu laden
 - **Repository**: wenn `/tinyc_repo.cfg` auf dem Dateisystem existiert, wird ein entferntes Programm-Repository angezeigt (siehe unten)
-- **Programm hochladen**: Datei-Upload mit Slot-Dropdown um eine `.tcb`-Datei direkt hochzuladen
+- **Programm hochladen**: Datei-Upload mit Slot-Dropdown um eine `.tcb`-Datei direkt hochzuladen. Das kleine Textfeld neben dem Slot ist der Ordner auf dem Gerät (z. B. `/module`); leer = Hauptordner
 
 ### Programm-Repository
 
@@ -6288,7 +6314,32 @@ GET /tc_api?cmd=run&slot=2     → Slot 2 starten
 GET /tc_api?cmd=stop&slot=1    → Slot 1 stoppen
 GET /tc_api?cmd=status         → Status aller Slots
 POST /tc_upload?slot=3&api=1   → .tcb in Slot 3 hochladen (JSON-Antwort)
+POST /tc_upload?slot=3&api=1&dir=/module   → dasselbe, abgelegt als /module/<name>.tcb (Ordner wird angelegt; .pvs folgt)
 ```
+
+**Upload-Ordner (`dir`).** `dir=/module` legt das Programm als `/module/<name>.tcb` ab und die Persist-Datei daneben; der Ordner wird bei Bedarf angelegt (mehrere Ebenen möglich). Ohne `dir` geht das Programm wie immer in den Hauptordner. Erlaubt ist nur ein einfacher absoluter Ordnername: Buchstaben, Ziffern, `_ - .` und `/`, höchstens 40 Zeichen, kein `..`, kein relativer Name, kein Leerzeichen, kein Teil, der mit `.` beginnt, kein leerer Teil, kein `/` am Ende. Alles andere antwortet mit HTTP 400 (`bad dir ...`), und der Slot behält sein Programm. Die Schutzliste und die Namensgrenze (64 Zeichen auf ESP32) gelten für den ganzen Pfad, `/module/` kostet davon 8. Die IDE hat dasselbe Feld neben der Slot-Auswahl, `tc_deploy.mjs` kennt `--dir /module`.
+
+### Schnittstelle für andere Treiber
+
+Ein Tasmota-Treiber (z. B. der HEMS-Treiber), der TinyC-Slots lädt, startet und mit Werten versorgt, nimmt nur diese Funktionen. Signatur und Bedeutung bleiben gleich, auch wenn TinyC innen umgebaut wird; `TinyCLoadFile()`, `TinyCStartVM()`, `tc_slot_active()`, die Share-Tabelle und das Slot-Struct sind intern und können sich ändern. Alle geben bei falscher Slot-Nummer oder fehlendem Programm `false` zurück.
+
+| Funktion | Bedeutung |
+|---|---|
+| `bool TinyCDrvLoad(uint8_t slot, const char *path)` | Programmdatei in den Slot laden (hält an, was dort lief, startet nicht) |
+| `bool TinyCDrvStart(uint8_t slot)` | geladenen Slot starten (`main()` läuft auf der Task des Slots) |
+| `bool TinyCDrvMainDone(uint8_t slot)` | `main()` ist fertig (ein reiner Callback-Slot bleibt „halted, aber lebendig“) |
+| `bool TinyCDrvActive(uint8_t slot)` | der Slot läuft, oder ist geladen und halted ohne Fehler (grüner Punkt auf `/tc`) |
+| `void TinyCDrvSaveSettings(void)` | `/tinyc.cfg` schreiben (Slot-Dateinamen, Autoexec-Flags) |
+| `bool TinyCShareSetInt(const char *key, int32_t v)` | die Share-Tabelle, dieselben Schlüssel wie `shareSetInt()` in TinyC |
+| `bool TinyCShareGetInt(const char *key, int32_t *v)` | `false`: Schlüssel fehlt, kein Integer, oder die Tabelle war 50 ms belegt (dann bleibt `*v` unverändert) |
+| `const char *TinyCDrvFile(uint8_t slot)` | Dateiname, für den der Slot eingestellt ist, `""` = keiner (auch bei falscher Slotnummer); Zeiger in die Einstellungen, bei längerem Gebrauch kopieren |
+| `bool TinyCDrvAutoexec(uint8_t slot)` | das Autoexec-Flag des Slots |
+| `void TinyCDrvSetAutoexec(uint8_t slot, bool on)` | setzt das Flag in den Einstellungen **und** im geladenen Slot; mit `TinyCDrvSaveSettings()` speichern |
+| `const char *TinyCDrvError(uint8_t slot)` | Text des VM-Fehlers des Slots (z. B. `Bounds error`), `nullptr` = kein Fehler; gilt bis zum nächsten Aufruf |
+| `int TinyCShareCount(void)` | Größe der Share-Tabelle (`TC_SHARE_MAX`) |
+| `bool TinyCShareEntry(int i, char *key, size_t klen, uint8_t *type, int32_t *iv, float *fv, char *str, size_t slen)` | geht die Tabelle durch: `true` = Eintrag `i` ist belegt (`type` 1 = Ganzzahl, 2 = Float, 3 = String), `false` = leer oder die Tabelle war 20 ms belegt; jeder Ausgabezeiger darf `nullptr` sein |
+
+Die Share-Funktionen gibt es nur, wenn die Share-Tabelle eingebaut ist (`TC_USE_SHARE`, auf ESP32 der Normalfall). `TinyCShareSetInt()` / `TinyCShareGetInt()` können nur Ganzzahlen; `TinyCShareEntry()` zeigt jeden Eintrag jedes Typs, nur lesend (`TinyCShareCount()` Einträge, leere liefern `false`).
 
 ### Variablen-Abfrage — `_Q()` Makro (Google Charts)
 

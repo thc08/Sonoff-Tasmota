@@ -1,43 +1,189 @@
-# SMGW reader 1.0.0: smart meter gateway over the HAN interface with TinyC
+# SMGW reader 1.2.12: smart meter gateway over the HAN interface with TinyC
 
-By Andreas (forum name meierchen006), taken over into the repository with his consent. Reads the official 15-minute meter
+By meierchen006 (forum name), taken over into the repository with his consent. Reads the official 15-minute meter
 readings (consumption 1.8.0, feed-in 2.8.0) from a PPC smart meter gateway over its HAN interface, keeps them as text on the SD card, shows day / month / year
 and offers CSV and an Excel query. Optional daily FTP backup. Optional electricity cost calculation from the same readings (slot 2 and `smgw_kosten.html`).
 
-**Version 1.0.0 (13.11.2026)** – first published release. All parts carry the same version; the scripts and the guide have it in their file names,
-the two pages keep their names (the firmware serves them as `/smgw.html.gz` and `/smgw_kosten.html.gz`) and show it inside.
+**Version 1.2.12 (18.12.2026)** – replaces 1.2.11. The parts carry their own versions: slot 0 **1.1.11**, slot 1 **1.1.0**, slot 2 **1.1.1**, `smgw.html` **1.2.12**, `smgw_kosten.html` **1.2.8**, the guide **1.2.12**.
+The scripts and the guide have the version in their file names, the two pages keep their names (the firmware serves them as `/smgw.html.gz` and `/smgw_kosten.html.gz`) and show it inside.
+`VERSION-1.2.12.txt` lists what goes where on the device and the md5 sums of all files.
 
-- `slot0-smgw_1.0.0.tc`: the reader (TLS, digest login or client certificate, evaluation in 1 KB pieces, files, clock-driven schedule, FTP backup, console `SMGW...`).
+New in 1.2.12 (details in `VERSION-1.2.12.txt`) – slot 0, the reader page and the guide:
+- **`slot0-smgw_1.1.11.tc`** replaces `slot0-smgw_1.1.9.tc` (1.1.10 was only an intermediate state):
+  - Logbook: a day without entries no longer stops the download. Some gateways answer such a day only with "Keine Daten vorhanden."
+    and no table; up to 1.1.9 the download stopped there. Now the day counts with 0 entries and the next day follows (1.1.10).
+  - The nightly FTP backup now includes the logbook (`smgw_logbuch.txt`, only when changed, and `smgw_logbuch_bis.txt`);
+    `SMGWFtp sync` always sends it, `SMGWFtp restore` brings it back when it is larger on the server. Reason: the metering operator can switch
+    profiles off remotely – what is only in the gateway is not safe.
+  - The day of the last successful backup is kept (line 5 of `/smgw_ftp.pos`, status field "ftpok"). If it is older than 2 days, the log
+    gets one line "SMG: WARNUNG FTP-Sicherung: ..." per day and the MQTT block reports `"FTP_ok":0` (otherwise 1; missing without FTP target).
+  - Logbook every 7 days automatically: once a day from 01:00, if the stored logbook is 7 or more days behind yesterday (the 02:00 backup
+    then saves it). Only after the logbook was downloaded once by hand.
+- **`smgw.html` 1.2.12**: tab Logbuch, "Alle Einträge" has a filter row – ID (most frequent first, with count), level (only WARNING and ERROR),
+  checkbox "10165 ausblenden" (the daily message "measured values provided", set by default), text search, counter "x von y". A click on an ID
+  filters on it. "Logbuch als .csv" saves what the filter shows.
+- Tested on the author's reader since 18.12.2026: fetch ok, first backup with the logbook (188 KB) done; page 1.2.12 with 816 logbook entries.
+- **Guide 1.2.12** (`ANLEITUNG-SMGW-Leser_1.2.12.pdf`): box "Neu in Version 1.2.12", file name 1.1.11 in section 5, sections 8, 9.2 (logbook in
+  backup/sync/restore, box "Die Sicherung muss laufen"), 9.4, 9.6 (automatic download, empty days, filter with new picture), 9.7 (`FTP_ok`),
+  FAQ "Im Log steht WARNUNG FTP-Sicherung".
+- `smgw_kosten.html`, slot 1, slot 2 and firmware unchanged.
+
+New in 1.2.11 – slot 0, the reader page and the guide:
+- **`slot0-smgw_1.1.9.tc`** replaces `slot0-smgw_1.1.8.tc`: meter readings over **MQTT**. `JsonCall` adds a block "SMGW" to the normal Tasmota
+  telemetry (`tele/<topic>/SENSOR`, every `TelePeriod`, default 300 s):
+  `"SMGW":{"Zeit":"YYYY-MM-DD hh:mm","Bezug_kWh":…,"Einspeisung_kWh":…,"Leistung_Bezug_W":…,"Leistung_Einspeisung_W":…}`.
+  Zeit = time of the last meter reading of today (meter 1); kWh = registers 1.8.0 / 2.8.0 as delivered by the gateway; the power is the mean of
+  the last quarter hour (difference to the quarter before × 4) – the gateway has no instantaneous power. Missing values are left out.
+  The values change after every fetch of the running day ("Takt heute" needed, e.g. 60 min); after a restart they are preset from
+  `/smgw_heute.txt`. Only meter 1. Without an MQTT broker everything runs as before.
+- **`smgw.html` 1.2.11** (1.2.10 was only an intermediate state): the power columns of the quarter-hour table are named "Bezug kW (berechnet)" /
+  "Einsp. kW (berechnet)" (calculated) with a tooltip. For the last stored day the 00:00 reading of the next day is taken from `smgw_heute.txt`,
+  so the last quarter hour 23:45–24:00 and the day total are complete at once instead of after the 00:20 fetch.
+- Tested on the author's reader since 17.12.2026: MQTT values arrived in Home Assistant every hour overnight without a gap.
+- **Guide 1.2.11** (`ANLEITUNG-SMGW-Leser_1.2.11.pdf`): box "Neu in Version 1.2.11", MQTT in section 1, file name 1.1.9 in section 5,
+  new section 9.7 "MQTT und Home Assistant" (fields, Takt, TelePeriod, example `configuration.yaml`, energy dashboard).
+- `smgw_kosten.html`, slot 1, slot 2 and firmware unchanged.
+
+New in 1.2.9 – the reader page and the guide:
+- **`smgw.html` 1.2.9** shows loading errors instead of a silent "keine Daten" (no data):
+  - Header: red box "Tagesliste nicht geladen" when `/smgw_tage.txt` does not arrive (no answer or an HTTP error), with "Erneut laden" (reload);
+    "Tagesliste leer" when it arrives empty although slot 0 reports days as stored ("gespeichert bis …") – `/smgwf` answers a missing file with an
+    empty body, not 404 – with a link to check the file over port 82. A new reader without data and a running fetch show no box.
+    Up to 1.2.8 the page only said "keine Daten" and the paging buttons were grey.
+  - Tab "Tag": red box "<month> nicht geladen" or "Werte von heute nicht geladen" with "Erneut versuchen" (retry). A month whose file did not
+    arrive is no longer remembered as empty until the page is reloaded; the yearly peaks then say "unvollständig" and are not cached.
+  - Tab "Logbuch": when the download stops (e.g. "Tag 2025-08-30 nicht gelesen"), a red box names the day and says that "0 Einträge" does not
+    mean an empty logbook; the console lines "SMG: Logbuch …" show the reason. The CSV button no longer says "erst herunterladen" right after a download.
+  - Tested on real data of a reader through a test server that fakes the errors (normal, list HTTP 500, list empty, month without answer + retry,
+    logbook stopped on the first day). Running on the author's reader since 13.12.2026.
+- **Guide 1.2.9** (`ANLEITUNG-SMGW-Leser_1.2.9.pdf`): box "Neu in Version 1.2.9", section 9.6 item "Abbruch", new FAQ on the red boxes.
+- `smgw_kosten.html`, slot 0, slot 1, slot 2 and firmware unchanged.
+
+New in 1.2.8 – both pages and the guide:
+- **`smgw_kosten.html` 1.2.8**: §14a module 3 with time windows **per quarter**. Part 3 of the tariff sheet shows Q1 to Q4, each with a table
+  low load | standard load | high load and the day bar below; standard load is worked out by the page (all remaining times, also several windows).
+  Tick "Modul 3 gilt in Qn" (off = the whole quarter at standard), "Zeiten übernehmen von" copies the windows of another quarter. Per tariff sheet,
+  so each year has its own; calculated only with "Modul 1 + 3" at the supplier and from "Modul 3 gilt ab". `/smgw_tarif.json` gets `fensterQ`
+  (four lists); older files (one list `fenster` for all quarters) are taken into all four quarters on loading and calculate as before. `fenster`
+  stays in the file (windows of the first ticked quarter), so older pages still read it. The price plan starts a new section at a quarter
+  boundary when the next quarter has other windows. Tested on real data: with the old tariff file 1.2.8 calculates exactly as 1.2.7; with
+  windows per quarter 35,040 quarter hours of 2027 checked against the price plan, no difference; 1.2.7 reads a file saved by 1.2.8.
+- **Both pages**: the button "Als PDF drucken" is now "Drucken" (the print dialog offers paper or PDF, depending on the chosen printer);
+  tariff comparison "im Druck: …" instead of "im PDF: …". Tab Status, row "Seite", shows 1.2.8.
+- **Guide 1.2.8** (`ANLEITUNG-SMGW-Leser_1.2.8.pdf`): boxes "Neu in Version 1.2.8" and "Version 1.2.6 und 1.2.7", slot 0 file name 1.1.8,
+  11.3 module 3 per quarter (new picture 07b), "Drucken" (pictures 01, 06, 08, 09).
+- Slot 0, slot 1, slot 2 and firmware unchanged.
+
+New in 1.2.7 – only the two pages:
+- **`smgw_kosten.html` 1.2.7**: when the current year (and the previous month) has no meter readings but older months do, the page now loads the
+  older months right away. Up to 1.2.6 it loaded only the current year first, found no day, showed "Noch keine Zählerstände" and stopped, so the
+  older months never came. Tested on real data shifted back by one year and without feed-in; with normal data it calculates as 1.2.6.
+- **`smgw.html` 1.2.7**: the buttons "Tabelle der Viertelstunden / Tage / Monate / Jahre" are green like the selected tab, so they are easy to find
+  (meter readings per quarter hour and per day). Tab Status, row "Seite", now shows 1.2.7 (it still said 1.2.3 since 1.2.4).
+- Slot 0, slot 1, slot 2, guide and firmware unchanged.
+
+New in 1.2.6 – slot 0 and both pages, for gateways that deliver only consumption 1.8.0 (no feed-in 2.8.0):
+- **`slot0-smgw_1.1.8.tc`** replaces `slot0-smgw_1.1.7.tc`: the day line in `/smgw_tage.txt` is written also when only one of the two values comes
+  (the missing field stays empty). Up to 1.1.7 a day needed both values – without feed-in the file was never created, the page stayed empty and every
+  restart fetched again from 01.01.2024. A day that is already in the month file is not appended a second time (only the day line is written).
+  Tested on a PPC gateway on 11.12.2026 (last day line removed, restart: same day line byte for byte, month file unchanged) and in the forum on a gateway without 2.8.0.
+- **`smgw.html` 1.2.6**: days, months and peaks show the consumption when feed-in is missing, instead of dropping the day.
+  FTP box: example Home Assistant FTP add-on (rights upload, download, dirlist, share; target folder below `/share`) or a USB stick on the router.
+- **`smgw_kosten.html` 1.2.6**: rows without feed-in are calculated (empty field = 0). Before, reading cut the empty last field and dropped the row,
+  so the page found no day at all. With both values it calculates as 1.2.3 (compared on real data).
+- Slot 1, slot 2, guide and firmware unchanged.
+
+New in 1.2.5 – slot 0 and the guide:
+- **`slot0-smgw_1.1.7.tc`** replaces `slot0-smgw_1.1.6.tc`: after each request it waits up to **15 s** for the first byte of the gateway's answer.
+  Before, `tlsReadLine` gave up after 3 s without a byte (`TC_TLS_IDLE_MS` of the firmware). A gateway in the forum answered more slowly; the reader
+  logged "Stufe 3" (no status line) although `tlsConnect` was ok. The log now shows `SMG: Antwort nach ... ms` when the gateway needs more than 2 s,
+  and after a failed request a second line `SMG: Diagnose <step>: Wartezeit auf die Antwort ... ms`. Tested on a PPC gateway on 06.12.2026.
+- **Guide 1.2.5** (`ANLEITUNG-SMGW-Leser_1.2.5.pdf`): box "Neu in Version 1.2.5", file names, FAQ on the diagnose line.
+- Pages, slot 1, slot 2 and firmware unchanged.
+
+New in 1.2.4 – only the guide:
+- Box "Das brauchst du" (what you need) at the very beginning; request for feedback from users of gateways by other manufacturers.
+- Section 1: consumption and feed-in depend on the evaluation profiles the metering point operator enables for the HAN access. How to check:
+  tab TAF of the reader, and the gateway log book (event 10215 "Auswerteprofil ... wurde aktiviert", BEZUG / EINSP).
+- Section 7: gateway lockout corrected – observed 5 minutes each time. Section 9.6: gateway self-test restart every 28 days, counted from the last restart.
+- FAQ "(1. Anfrage)": the first request carries no credentials, so the password is not the cause; cross-check with a laptop; a struck-out https in the browser
+  only means the gateway's own certificate.
+- Scripts, pages and firmware unchanged.
+
+New in 1.2.3:
+- **`smgw.html` 1.2.3**: the message next to the FTP button "Daten jetzt sichern" follows the result (red on failure, green with the result text).
+  Before, it always said green "fertig" after 30 s, even when the row above showed an error.
+- **`smgw_kosten.html` 1.2.3** loads faster: the own values `/smgw_eigen_JJJJ.txt` of older years (about 1.3 MB each) come from the browser storage (IndexedDB)
+  in the background and are checked against the SD card at most once a day; which `/smgw_monat_JJJJ.txt` and `/smgw_ergaenzung.txt` exist is kept there too,
+  so the start no longer sends nine single requests (mostly 404). A file put on the SD card by hand or from another browser shows up the next day.
+  Current month: "vorläufig, bis heute HH:MM" instead of the wrong "bis gestern"; "1 Tag" instead of "1 Tage".
+- Scripts, guide and firmware unchanged.
+
+New in 1.2.2:
+- **`smgw.html` 1.2.2** (27.11.2026): tab Status, row "Funkchip (WLAN)": on the ESP32-S3 (Wi-Fi built into the processor) it now says
+  "im Prozessor eingebaut (keine eigene Funk-Firmware)" instead of "–". Only the ESP32-P4 has a separate radio chip (ESP32-C6) with its own firmware version.
+- **One download for all files**: the release "testing" also has `tinyc32s3-eth-smgw-dateien.zip` with everything for the SD card (folder `1-SD-Karte`) and the slots
+  (folder `2-TinyC-IDE-Slots`), plus README, VERSION, the guide and the Excel example. No more single downloads from GitHub, and Windows cannot append `.txt` to the `.tc` files.
+- **IDE** (release 1.6.83): shows "Close" also when opened via `smgw.local`, and after "Compile" says why no device answers ("Device requires a password (HTTP 401)",
+  "No device address entered", "No device reachable at <address>") instead of always "No device reachable". `TinyCIde` / "IDE aktualisieren" now fetch the same IDE.
+- **Guide 1.2.2**: section 5.1 starts with the zip download; notes on the IDE updated (5.2, 5.3). The ready-made image was tested on 25.11.2026 on a fresh
+  ESP32-S3-ETH, including a cold start after several minutes without power (SD card over SPI found at once, all slots started).
+- Scripts and `smgw_kosten.html` unchanged.
+
+New in 1.2.1:
+- **Ready-made firmware** for the ESP32-S3-ETH: image `tinyc32s3-eth-smgw` in the release "testing" (`tinyc32s3-eth-smgw.factory.bin` for the first flash over USB,
+  `tinyc32s3-eth-smgw.bin` for updates). No Wi-Fi, no MQTT, no location, **no fixed address** (LAN and Wi-Fi by DHCP) and **no FTP server**; hotspot and host name `SMGW`,
+  mDNS on (`http://smgw.local/`). Build it yourself only for the ESP32-P4 or for own changes (`firmware/`, guide 4.1–4.3).
+- **LAN address of the reader**: the HAN socket has no DHCP server, so the user enters a free address in the gateway's network once, tab "Einstellungen" of the reader page (guide 5.4).
+  `smgw.html` 1.2.1 leaves the field empty while the LAN runs on DHCP (before it showed e.g. "0.0.0.0 (192.168.x.y)").
+- **Cost page 1.2.2**: saving the tariff sheet also writes a **price plan** for other devices in the home network (e.g. an energy manager), so they can compute the
+  energy price per quarter hour themselves: `/smgw_preisplan.json` and the same numbers as one line in `/smgw_preisplan.txt` (for TinyC scripts). Main meter only, no names, no variants.
+  "So sieht ein Tag aus" shows the 96 quarter hours with equal width, grouped by hour.
+- **Guide 1.2.1**: commissioning rewritten step by step as tested on a fresh reader (25.11.2026): pages via "Werkzeuge → Dateisystem verwalten" onto the SD card, scripts via the
+  TinyC IDE into the slots, autostart "A" green (with pictures); direct download links; Windows may append `.txt` to downloaded `.tc` files.
+
+New in 1.2.0:
+
+- **Gateway logbook** (slot 0 1.1.6, tab "Logbuch" on the reader page): fetches the consumer logbook of the gateway only on a button press (`SMGWLogbuch`), day by day, into `/smgw_logbuch.txt`;
+  identifiers are masked, the reader's own logins are left out. The page shows the last 12 errors and the days with fewer than 96 quarter hours.
+- **Login / logout switch** on the reader and the cost page (only when a web password is set), so commands such as "download logbook" no longer seem to do nothing without a login.
+- **Tariff variants** for the tariff comparison, **monthly advance payment per tariff sheet**, charts with a **scale** (kW per quarter hour, kWh or EUR per month / billing year).
+- `SMGWTestTag` stores the raw answer as `/smgw_testtag.secret` (it contains the meter number; port 82 blocks `.secret` files).
+
+- `slot0-smgw_1.1.11.tc`: the reader (TLS, digest login or client certificate, evaluation in 1 KB pieces, files, clock-driven schedule, FTP backup incl. logbook, console `SMGW...`, MQTT block "SMGW").
   The first fetch starts at 01.01.2024 (§14a EnWG) and takes everything the gateway has: days for which the gateway answers "Keine Zählerdaten vorhanden"
   before the first reading are skipped and not stored; any other answer without values stops the fetch with an error instead of skipping silently.
   Once a day it stores the validity of the gateway's TLS certificate in `/smgw_gateway.json` (needs the firmware command `TinyCTlsGueltig`, see below).
-  `SMGWTestTag YYYY-MM-DD` queries one day without storing anything (log line + raw answer in `/smgw_testtag.html`), only after a successful login.
-- `slot1-smgwweb_1.0.0.tc`: button on the main page, `/smgw`, `/smgwj`, `/smgwf`, `/smgwzugang`. Own slot because slot 0 is busy during a fetch.
-- `slot2-smgwkosten_1.0.0.tc` (optional, needs TinyC 1.6.78 or later): fetches the day-ahead exchange prices DE-LU (15 min) from api.energy-charts.info, one request per month file
+  `SMGWTestTag YYYY-MM-DD` queries one day without storing anything (log line + raw answer in `/smgw_testtag.secret`), only after a successful login.
+- `slot1-smgwweb_1.1.0.tc`: button on the main page, `/smgw`, `/smgwj`, `/smgwf`, `/smgwzugang`. Own slot because slot 0 is busy during a fetch.
+- `slot2-smgwkosten_1.1.1.tc` (optional, needs TinyC 1.6.78 or later): fetches the day-ahead exchange prices DE-LU (15 min) from api.energy-charts.info, one request per month file
   (`/smgw_boerse_JJJJ-MM.txt`), from the first year with readings (at most six years back, seven calendar years kept), the next day from 14:00;
   never while slot 0 talks to the gateway. Serves `/smgwkosten` and `/smgwb`.
-- `smgw.html` (+ `.gz`, version 1.0.0 inside): the reader page. Only `smgw.html.gz` belongs on the SD card (the device always serves the `.gz` and falls back to the
+- `smgw.html` (+ `.gz`, version 1.2.12 inside): the reader page. Only `smgw.html.gz` belongs on the SD card (the device always serves the `.gz` and falls back to the
   plain `.html` only when no `.gz` exists); `smgw.html` is the readable source (repack with `gzip -9 -k -n`). The switch "SMGW-Leser | Stromkosten" appears only when slot 2 answers.
   Day chart: the tooltip shows the whole quarter hour ("16:45 – 17:00 Uhr"); on the October DST day the stored quarter 02:45 covers 75 minutes
-  (the gateway sends 02:00–02:45 twice, the first one is kept) and is shown as such. Button "Als PDF drucken" (one A4 page) in day, month, year and all years.
+  (the gateway sends 02:00–02:45 twice, the first one is kept) and is shown as such. Button "Drucken" (one A4 page, paper or PDF) in day, month, year and all years.
 - `smgw_kosten.html` (+ `.gz`, optional extension, only the `.gz` on the SD card): costs per quarter hour, day, month and billing year, with a box "§14a EnWG – calculated benefit"
   (module 1 flat rate per BNetzA BK8-22/010-A Rn. 92/93, 80 EUR gross + 3,750 kWh × grid price gross × 0.2; module 3 = cost with module 1 minus cost with modules 1 + 3).
-  Tariffs as one **tariff sheet per year**. All time windows (supplier, module 3, offers) are quarter hours: "from" is included, "to" is not
+  Tariffs as one **tariff sheet per year**; module 3 time windows per quarter (since 1.2.8). All time windows (supplier, module 3, offers) are quarter hours: "from" is included, "to" is not
   (22:00–06:00 = 22:00:00 to 05:59:59). Tariffs are stored in `/smgw_tarif.json` (written over port 83, read back and compared); before every save the previous
   version is kept as `/smgw_tarif.bak`, and saving is blocked if an existing sheet could not be read (so it is never overwritten with the example values).
   A recalculation without warranty; only the supplier's bill counts.
-- `ANLEITUNG-SMGW-Leser_1.0.0.pdf` (+ `quellen/Anleitung-SMGW-Leser_1.0.0.html` and `quellen/bilder/`): where to get the files and where each one goes (section 5.1), hardware,
-  network, finding the reader again, build variant, commissioning, credentials, files, operation, FTP backup, certificate, FAQ, and in section 11 the optional cost
+- `Muster-15min-Werte_1.0.1.xlsx`: example workbook for the Excel import of 15-minute values (guide, picture 11).
+- `ANLEITUNG-SMGW-Leser_1.2.12.pdf` (+ `quellen/Anleitung-SMGW-Leser-quelle.html` and `quellen/bilder/`): where to get the files and where each one goes (section 5.1), hardware,
+  network, finding the reader again, ready-made firmware or build variant, commissioning, credentials, files, operation, FTP backup, certificate, FAQ, and in section 11 the optional cost
   calculation (slot 2) including "so wird gerechnet" (all formulas).
 
-**Own use, own risk.** No ready-made firmware: it has to be built by yourself (see the guide). Tested only with the hardware named in the guide (Waveshare ESP32-S3-ETH or
+**Own use, own risk.** Ready-made firmware for the ESP32-S3-ETH in the release (see above); for the ESP32-P4 build it yourself (see the guide). Tested only with the hardware named in the guide (Waveshare ESP32-S3-ETH or
 ESP32-P4-WIFI6-POE-ETH, both with LAN to the HAN socket and WLAN to the home network), a PPC gateway and a meter with consumption and feed-in.
-Other gateways and meters without 2.8.0 are not tested.
+Other gateways are not tested; a gateway without 2.8.0 (consumption only) works since 1.2.6 (tested in the forum).
 
-**Firmware requirements:**
-- TinyC 1.6.78, branch `universal` from 12.11.2026 (for `TinyCTlsGueltig`); `xdrv_124_tinyc_vm.h` changes (`TC_TLS_RX_BUF`, `tlsConnect` offering ECDSA) and,
+**Firmware requirements when building it yourself** (the ready-made image already has all of this):
+- TinyC branch `universal` from 18.11.2026 (commit `dcf163558`, `TC_MAX_FILE_HANDLES` adjustable) with `#define TC_MAX_FILE_HANDLES 8` in the device block (guide 4.3).
+  Also needed: TinyC 1.6.78 or later (for `TinyCTlsGueltig`); `xdrv_124_tinyc_vm.h` changes (`TC_TLS_RX_BUF`, `tlsConnect` offering ECDSA) and,
   for login by client certificate, `TinyCTlsCert` (needs `USE_MQTT_CLIENT_CERT`).
-- Finding the reader by name: `USE_DISCOVERY` + `WEBSERVER_ADVERTISE` in the device block and `SetOption55 1` on the device (`http://smgw.local/` with topic `SMGW`).
+- No fixed LAN address in the device block and no FTP server (`#undef USE_FTP`: it would hand out the `.secret` files; the nightly backup is the FTP client in the script).
+- Finding the reader by name: `USE_DISCOVERY` + `WEBSERVER_ADVERTISE` in the device block, topic `SMGW` and `SetOption55 1` (`http://smgw.local/`).
   If the reader replaces an older device with the same name, delete the old entry in the FRITZ!Box network list.
 
 **Security:** no credentials, meter numbers or gateway identifiers are in these files. The credentials live only in `*.secret` files on the device; TinyC blocks them on

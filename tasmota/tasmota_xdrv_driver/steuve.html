@@ -7,6 +7,7 @@
     EEBusStatus    Verbindungen          EEBusPeers / EEBusScan   Fundliste (mDNS)
     EEBusCsTrust   Vertrauen setzen/entziehen (genau ein Energy Guard)
     STVLIST        Messwerte je Platz (Skript steuve_verbraucher v003)
+    STVKONT        (Skript ab v012) Steuerkontakt je Platz: NO/NC, Leistung bei Begrenzung, Rueckmeldeeingang, Bestaetigung
     STVCFG/STVSET  Liste der Verbraucher (Shelly/Tasmota) lesen/speichern, STVPROBE Modell erfragen, STVMODE simulierte Abschaltung
     EEBusCsMsg     Meldungen vom/an den Energy Guard (Ringspeicher im Treiber, SteuVE v009) — Reiter Meldungen
     EEBusCsSim     Grenze lokal simulieren — nur Inbetriebnahme
@@ -17,7 +18,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SteuVE</title>
+<title>EEBUS-SteuVE-Gateway</title>
 <style>
 :root{
   color-scheme: dark;
@@ -46,10 +47,10 @@ h1{font-size:22px;margin:0;font-weight:650}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px;border-bottom:1px solid var(--ring);padding-bottom:8px}
 .tabs button{background:var(--surface);color:var(--ink-2);border:1px solid var(--ring);border-radius:8px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
 .tabs button[aria-selected="true"]{background:#FFEB9C;color:#9C5700;border-color:#FFEB9C;font-weight:600}
-.tabs button.rechts{margin-left:auto}   /* 09.11. (Andreas): Reiter Status rechts wie beim SMGW-Leser und HEMS */
+.tabs button.rechts{margin-left:auto}   /* 09.11. (meierchen006): Reiter Status rechts wie beim SMGW-Leser und HEMS */
 .kv.gs{grid-template-columns:max-content 1fr;gap:3px 18px} .kv.gs span:nth-child(even){text-align:left}
 .btn{background:var(--surface);color:var(--ink-2);border:1px solid var(--ring);border-radius:8px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer}
-a.btn{text-decoration:none}   /* 06.11. (Andreas): wie HEMS */
+a.btn{text-decoration:none}   /* 06.11. (meierchen006): wie HEMS */
 .btn.tas{background:#1fa3ec;color:#fff;border:0;text-decoration:none}
 .btn#theme{background:#FFEB9C;color:#9C5700;border:0}
 .pane{display:none} .pane.on{display:block}
@@ -75,7 +76,7 @@ a.btn{text-decoration:none}   /* 06.11. (Andreas): wie HEMS */
 .card{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px 16px;min-width:0}
 .card h2{font-size:13px;font-weight:600;color:var(--ink-2);margin:0 0 6px;display:flex;align-items:center;gap:8px}
 .sw{width:10px;height:10px;border-radius:3px;flex:none}
-/* 31.10. (Andreas): Verbraucher-Karten gleich hoch - Name einzeilig, Kennzeichen in eigener, immer freigehaltener Zeile */
+/* 31.10. (meierchen006): Verbraucher-Karten gleich hoch - Name einzeilig, Kennzeichen in eigener, immer freigehaltener Zeile */
 .vname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .vtags{min-height:20px;margin:0 0 6px;white-space:nowrap;overflow:hidden}
 .hero{font-size:28px;font-weight:650}
@@ -112,7 +113,7 @@ section{margin-top:18px} section>h3{font-size:15px;margin:0 0 8px;font-weight:60
 .tr.ja{background:#37c871;color:#0e1013} .tr.nein{background:#e05a4a;color:#fff} .tr.neu{background:#fab219;color:#0e1013}
 .cfg td{vertical-align:middle}
 .cfg input[type=text]{background:var(--surface-2);color:var(--ink);border:1px solid var(--ring);border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;width:100%;min-width:90px}
-.cfg input.ip{max-width:150px;font-family:ui-monospace,Consolas,monospace}
+.cfg input.ip{max-width:150px;min-width:142px;font-family:ui-monospace,Consolas,monospace}   /* 21.11.2026: volle IP xxx.xxx.xxx.xxx sichtbar */
 .cfg input.nw{max-width:90px;text-align:right}
 .cfg input[type=checkbox]{width:18px;height:18px;accent-color:#fab219;cursor:pointer}
 .cfg select{background:var(--surface-2);color:var(--ink);border:1px solid var(--ring);border-radius:6px;padding:5px 6px;font:inherit;font-size:12px}
@@ -136,7 +137,7 @@ tr.leer td{opacity:.45} tr.leer td.ipz{opacity:1}
 tr.wichtig td{background:rgba(250,178,25,.12)} tr.wichtig td:nth-child(4){font-weight:600}
 tr.abgew td{background:rgba(224,90,74,.15)}
 pre{background:var(--surface-2);border:1px solid var(--ring);border-radius:6px;padding:8px 10px;white-space:pre-wrap;font-size:12px;margin:0;max-height:160px;overflow:auto}
-/* 31.10. (Andreas): eigene Rueckfrage statt Browserfenster - das sah wie eine Windows-Meldung aus */
+/* 31.10. (meierchen006): eigene Rueckfrage statt Browserfenster - das sah wie eine Windows-Meldung aus */
 dialog.frage { background:var(--surface); color:var(--ink); border:2px solid var(--warn); border-radius:10px; padding:0; max-width:min(460px,calc(100vw - 32px)); }
 dialog.frage::backdrop { background:rgba(0,0,0,.65); }
 .frage_kopf { background:var(--warn); color:#000; font-weight:700; padding:10px 14px; }
@@ -145,14 +146,14 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
 .frage_knoepfe button { border:1px solid var(--axis); border-radius:6px; padding:8px 14px; cursor:pointer; font-weight:600; background:var(--surface-2); color:var(--ink); }
 .frage_knoepfe button.ja { background:var(--crit); border-color:var(--crit); color:#fff; }
 </style>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2234%22%20r%3D%2220%22%20fill%3D%22none%22%20stroke%3D%22%2337c871%22%20stroke-width%3D%226%22%2F%3E%3Cg%20transform%3D%22translate(32%2034)%20scale(1.5)%22%3E%3Cpath%20d%3D%22M2-9L-5%201H0L-2%209L6-2H1Z%22%20fill%3D%22%2337c871%22%2F%3E%3C%2Fg%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2213%22%20r%3D%2212%22%20fill%3D%22%23f5c518%22%2F%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2249%22%20r%3D%2212%22%20fill%3D%22%2342a5f5%22%2F%3E%3Ccircle%20cx%3D%2252%22%20cy%3D%2249%22%20r%3D%2212%22%20fill%3D%22%23ff9800%22%2F%3E%3C%2Fsvg%3E">   <!-- 06.11. (Andreas): Tab-Symbol wie HEMS -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2234%22%20r%3D%2220%22%20fill%3D%22none%22%20stroke%3D%22%2337c871%22%20stroke-width%3D%226%22%2F%3E%3Cg%20transform%3D%22translate(32%2034)%20scale(1.5)%22%3E%3Cpath%20d%3D%22M2-9L-5%201H0L-2%209L6-2H1Z%22%20fill%3D%22%2337c871%22%2F%3E%3C%2Fg%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2213%22%20r%3D%2212%22%20fill%3D%22%23f5c518%22%2F%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2249%22%20r%3D%2212%22%20fill%3D%22%2342a5f5%22%2F%3E%3Ccircle%20cx%3D%2252%22%20cy%3D%2249%22%20r%3D%2212%22%20fill%3D%22%23ff9800%22%2F%3E%3C%2Fsvg%3E">   <!-- 06.11. (meierchen006): Tab-Symbol wie HEMS -->
 </head>
 <body>
 <div class="wrap">
 <header>
-  <div style="display:grid;grid-template-columns:auto auto;column-gap:14px;align-items:center;justify-items:start">   <!-- 06.11. (Andreas): Kopf wie HEMS - Logo, Adresse darunter, Datum/Uhrzeit/Laufzeit daneben -->
+  <div style="display:grid;grid-template-columns:auto auto;column-gap:14px;align-items:center;justify-items:start">   <!-- 06.11. (meierchen006): Kopf wie HEMS - Logo, Adresse darunter, Datum/Uhrzeit/Laufzeit daneben -->
     <span style="justify-self:center;line-height:0"><svg width="36" height="36" role="img" aria-label="HEMS-Logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="22" fill="none" stroke="#37c871" stroke-width="3"/><g transform="translate(32 32) scale(1.1)"><path d="M2-9L-5 1H0L-2 9L6-2H1Z" fill="#37c871"/></g><circle cx="32" cy="11" r="10.500" fill="#2a2600"/><circle cx="32" cy="11" r="3.7" fill="#f5c518"/><line x1="37.6" y1="11" x2="40.1" y2="11" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="35.9" y1="14.9" x2="37.7" y2="16.7" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="32" y1="16.6" x2="32" y2="19.1" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="28.1" y1="14.9" x2="26.3" y2="16.7" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="26.4" y1="11" x2="23.9" y2="11" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="28.1" y1="7.1" x2="26.3" y2="5.3" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="32" y1="5.4" x2="32" y2="2.9" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><line x1="35.9" y1="7.1" x2="37.7" y2="5.3" stroke="#f5c518" stroke-width="1.6" stroke-linecap="round"/><circle cx="13" cy="44" r="10.500" fill="#0a1a2a"/><g transform="translate(13 43.5) scale(0.56)"><path d="M-14 5V1L-10-6Q-9-8-6-8H6Q9-8 10-6L14 1V5Q14 6 13 6H-13Q-14 6-14 5Z" fill="#42a5f5"/><path d="M-8-5Q-7.500-6-6-6H-1V-1H-10ZM1-6H6Q7.500-6 8-5L10-1H1Z" fill="#fff" opacity=".85"/><circle cx="-8" cy="6" r="3.600" fill="#16202b" stroke="#42a5f5" stroke-width="1.400"/><circle cx="8" cy="6" r="3.600" fill="#16202b" stroke="#42a5f5" stroke-width="1.400"/></g><circle cx="51" cy="44" r="10.500" fill="#241a08"/><g transform="translate(51 44) scale(0.62)"><circle r="13" fill="none" stroke="#ff9800" stroke-width="2.600"/><path d="M0 0C-5-3-5-9 0-10.500C3.500-9 3.500-4 0 0Z" fill="#ff9800" transform="rotate(0)"/><path d="M0 0C-5-3-5-9 0-10.500C3.500-9 3.500-4 0 0Z" fill="#ff9800" transform="rotate(120)"/><path d="M0 0C-5-3-5-9 0-10.500C3.500-9 3.500-4 0 0Z" fill="#ff9800" transform="rotate(240)"/><circle r="2" fill="#ff9800"/></g></svg></span>
-    <h1 title="steuerbare Verbrauchseinrichtung">SteuVE</h1>
+    <h1 title="Gateway für steuerbare Verbrauchseinrichtungen (beliebige Verbraucher dahinter)">EEBUS-SteuVE-Gateway</h1>
     <div class="sub" id="sub_ip" style="justify-self:center">—</div>
     <div class="sub" id="sub" style="font-size:16px">—</div>
   </div>
@@ -168,12 +169,12 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
   <button role="tab" data-t="hm">Meldungen</button>
   <button role="tab" data-t="prot">Protokoll</button>
   <button role="tab" data-t="test">Test &amp; Einstellungen</button>
-  <button role="tab" data-t="stat" class="rechts">Status</button>   <!-- 09.11. (Andreas) -->
+  <button role="tab" data-t="stat" class="rechts">Status</button>   <!-- 09.11. (meierchen006) -->
 </nav>
 
 <!-- ================= SteuVE (Geraet) ================= -->
 <div class="pane" data-p="dev">
-<!-- 31.10. (Andreas): zwei Kacheln, HEMS / Energy Guard vorne; die Kennung braucht man nur beim Koppeln -->
+<!-- 31.10. (meierchen006): zwei Kacheln, HEMS / Energy Guard vorne; die Kennung braucht man nur beim Koppeln -->
 <nav class="tabs subt" role="tablist">
   <button role="tab" data-u="hems" aria-selected="true">HEMS / Energy Guard (Steuerbox)</button>
   <button role="tab" data-u="kenn" aria-selected="false">Eigene Kennung</button>
@@ -245,7 +246,7 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
       §14a-Sollwert der Steuerbox), ohne HEMS dem Energy Guard (Steuerbox) selbst (Direktsteuerung). Entziehen trennt die
       Verbindung sofort; die SteuVE läuft dann autonom (ohne Begrenzung). „Vertrauen“ hier = der Energiemanager aus der
       Fundliste; ein anderes Gerät unten in der Liste wählen.</p>
-    <!-- 31.10. (Andreas): QR-Codes des vertrauten Geraets (HEMS oder Steuerbox), Aufbau wie bei der eigenen Kennung -->
+    <!-- 31.10. (meierchen006): QR-Codes des vertrauten Geraets (HEMS oder Steuerbox), Aufbau wie bei der eigenen Kennung -->
     <div class="row"><button class="btn" id="eg_qr_auf">QR-Codes anzeigen</button></div>
     <div id="eg_qr_box" style="display:none">
       <p class="note" id="eg_qr_leer" style="display:none">Kein QR-Code: Es ist kein Gerät vertraut, oder es steht nicht in der Fundliste („neu suchen“).</p>
@@ -289,7 +290,7 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
 <section>
   <h3>Verbraucher <span class="note">— Abschaltreihenfolge: höchste Priorität zuerst</span></h3>
   <div class="card tblwrap"><table>
-    <thead><tr><th>Verbraucher</th><th style="text-align:center">Messgerät (M)<br>Schalter (S)</th><th>Gerät</th><th>Adresse</th><th>Nennleistung</th><th>Priorität</th><th>jetzt</th><th>Zustand</th><th>erreichbar</th></tr></thead>
+    <thead><tr><th>Verbraucher</th><th style="text-align:center">Messgerät (M)<br>Schalter (S)<br>Steuerkontakt (K)</th><th>Gerät</th><th>Adresse</th><th>Nennleistung</th><th>Priorität</th><th>jetzt</th><th>Zustand</th><th>erreichbar</th></tr></thead>
     <tbody id="vtab"><tr><td colspan="9">—</td></tr></tbody>
   </table>
   <p class="note">Geschaltet werden nur Verbraucher, die gerade ziehen. Wieder eingeschaltet wird gestaffelt, einer je 60 s
@@ -303,11 +304,12 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
 <section style="margin-top:0">
   <h3>Verbraucher <span class="note">— Shelly oder Tasmota · Prio 1 wird zuletzt abgeschaltet, Prio 4 zuerst</span></h3>
   <div class="card tblwrap"><table class="cfg">
-    <thead><tr><th>Prio</th><th>Fake</th><th>IP</th><th>Verbraucher</th><th>max. Nennleistung</th><th>abschaltbar</th><th>Gerät / Testprofil</th><th></th></tr></thead>
-    <tbody id="shtab"><tr><td colspan="8">—</td></tr></tbody>
+    <thead><tr><th>Prio</th><th>Fake</th><th>IP</th><th>Verbraucher</th><th>max. Nennleistung</th><th>abschaltbar</th><th>Steuer&shy;kontakt<br><span class="note">nur Shelly 1</span></th><th>Gerät / Testprofil<br><span class="note">Steuerkontakt: gesteuertes Gerät</span></th><th></th></tr></thead>
+    <tbody id="shtab"><tr><td colspan="9">—</td></tr></tbody>
   </table>
   <p class="note">Nennleistung = höchste Leistung des tatsächlichen Verbrauchers (Typenschild), leer = 3.680 W (16 A); die Summe
-    meldet die SteuVE dem HEMS. IP leer oder 1. Oktett 0 (z. B. 0.0.0.0) = Platz frei: wird nicht abgefragt, nicht
+    meldet die SteuVE dem HEMS. Ein <b>Steuerkontakt</b> legt nur einen Kontakt am Steuereingang eines Geräts um und
+    hat keine eigene Nennleistung – das Feld ist dann gesperrt, er zählt nicht zur Summe (Skript ab v025). Rechts wählst du, welche steuerbare Verbrauchseinrichtung nach § 14a EnWG am Kontakt hängt: Wärmepumpe, Klimaanlage, Wallbox oder Speicher (Skript ab v026). IP leer oder 1. Oktett 0 (z. B. 0.0.0.0) = Platz frei: wird nicht abgefragt, nicht
     geschaltet und zählt nicht. <b>Fake</b> = der Platz wird simuliert (Testprofil), es geht nichts an das Gerät; beim
     Anhaken trägt die Seite selbst eine Schein-IP 10.0.0.x ein.
     <b>abschaltbar</b> aus = wird nur gemessen. Ein Fake-Platz bekommt beim Anhaken automatisch die Schein-IP 10.0.0.x. Waschmaschine, Trockner, Geschirrspüler können beim Abschalten ihr Programm abbrechen.</p>
@@ -413,7 +415,7 @@ dialog.frage::backdrop { background:rgba(0,0,0,.65); }
   <div class="card"><pre id="out">—</pre></div>
 </section>
 </div>
-<!-- 09.11.2026 (Andreas): Reiter Status rechts wie beim SMGW-Leser und HEMS - nur lesen, jede Minute neu -->
+<!-- 09.11.2026 (meierchen006): Reiter Status rechts wie beim SMGW-Leser und HEMS - nur lesen, jede Minute neu -->
 <div class="pane" data-p="stat">
   <div class="card"><h2>Gerät (SteuVE)</h2><div class="kv gs" id="st_geraet"><span>Stand</span><span>wird gelesen …</span></div></div>
   <div class="card" style="margin-top:12px"><h2>Kopplungen (EEBUS)</h2><div class="kv gs" id="st_kopp"><span>Stand</span><span>wird gelesen …</span></div></div>
@@ -436,6 +438,7 @@ function cmd(c){
 function say(j){ $('out').textContent = JSON.stringify(j); }
 
 // ---- Zustand der Seite
+let KONT = null;   // 21.11.2026: STVKONT [Platz,'NO'|'NC'|'-',W,'NO'|'NC'|'-',Bestaetigung] (null = Skript ohne Steuerkontakt)
 let CS = null, VL = null, CFG = null, MELD = -1, ST = [], PEERS = [], LOGLAST = '', VLFEHL = 0, SHDIRTY = false;
 const FARBE = [['#42a5f5','#0a1a2a'],['#26c6da','#08222a'],['#4caf50','#0c1f10'],['#d05a5a','#2a1414'],
                ['#ab47bc','#1f0f24'],['#ffa726','#2a1c08'],['#8d6e63','#1f1714'],['#78909c','#151b1e']];
@@ -455,6 +458,46 @@ function icon(n){
   if (/heiz/.test(n)) { return '&#128293;'; }
   return '&#128268;';
 }
+// 21.11.2026 (meierchen006): STEUERKONTAKT = Shelly 1 (Gen1, Plus 1, Plus 1 Mini, 1 Gen3/Gen4, 1 Mini Gen3/Gen4) mit
+// potentialfreiem Kontakt, ohne Messung. Er legt bei einer Begrenzung den Steuereingang eines Geraets um (z. B. Wallbox).
+// NC = Kontakt am Geraet normal geschlossen, oeffnet bei Begrenzung (Relais aus); NO = normal offen, schliesst bei
+// Begrenzung (Relais ein). Skript v012 meldet Zahlen (Kontakt 1 = NC, 2 = NO; Eingang 1 = NO, 2 = NC), ab v013 Text.
+const SHELLY1 = ['SHSW-1 ', 'Plus1 ', 'Plus1Mini ', 'S1G3 ', 'S1G4 ', 'Mini1G3 ', 'Mini1G4 '];   // wie kontaktErlaubt() im Skript
+function istShelly1(model){ return !!model && SHELLY1.some(p => model.indexOf(p) === 0); }
+function kontNorm(v, eingang){
+  if (v === 'NO' || v === 'NC') { return v; }
+  if (v === 1) { return eingang ? 'NO' : 'NC'; }
+  if (v === 2) { return eingang ? 'NC' : 'NO'; }
+  return '-';
+}
+function kontVon(pl){
+  if (!Array.isArray(KONT)) { return null; }
+  const k = KONT.find(x => x[0] === pl);
+  if (!k) { return null; }
+  return {k:kontNorm(k[1], false), w:k[2] || 0, e:kontNorm(k[3], true), st:k[4] || 0, g:GERAET[k[7]] ? k[7] : '-'};   // 29.11.: g ab Skript v026
+}
+// 29.11.2026 (meierchen006): gesteuertes Geraet hinter einem Steuerkontakt - die vier steuerbaren Verbrauchseinrichtungen
+// nach § 14a EnWG (Skript ab v026, STVKONT 5. Feld / Ausgabe 8. Feld). Nur Angabe, aendert nichts an der Rechnung.
+const GERAET = {WP:'Wärmepumpe', KLIMA:'Klimaanlage', WALLBOX:'Wallbox', SPEICHER:'Speicher'};
+function gerSel(v){
+  return '<select class="gs" title="Welche steuerbare Verbrauchseinrichtung (§ 14a EnWG) hängt an diesem Steuerkontakt?">' +
+    [['-', '– Gerät wählen']].concat(Object.entries(GERAET)).map(o => `<option value="${o[0]}"${o[0] === v ? ' selected' : ''}>${o[1]}</option>`).join('') + '</select>';
+}
+// 21.11.2026 (meierchen006): beim Steuerkontakt keine Leistung, nur der Kontaktzustand. Shelly 1: Relais ein = Kontakt geschlossen.
+function kontZust(an){ return an === 1 ? 'CLOSE' : (an === 0 ? 'OPEN' : '?'); }
+// Begrenzungsstellung: NC -> OPEN (Relais aus), NO -> CLOSE (Relais ein)
+function kontBegr(k, an){ return (k === 'NC' && an === 0) || (k === 'NO' && an === 1); }
+function kontKachel(k, an){
+  const col = an !== 0 && an !== 1 ? '#898781' : (kontBegr(k, an) ? '#fab219' : '#37c871');
+  return `<span title="zurückgelesener Kontakt (Shelly 1: Relais ein = CLOSE)${kontBegr(k, an) ? ' · Begrenzungsstellung' : ''}" style="display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:72px;height:28px;margin-top:4px;padding:0 4px;border:2px solid ${col};border-radius:6px;font-weight:bold;font-size:12px;color:${col};white-space:nowrap">${kontZust(an)}</span>`;
+}
+function istKont(x){ return !!(x && x.kont && x.kont.k !== '-'); }
+function kontText(x){
+  if (!x || x.k === '-') { return ''; }
+  const st = x.st === 1 ? ' · bestätigt (Relais)' : (x.st === 2 ? ' · bestätigt (Eingang)' : (x.st === -1 ? ' · NICHT bestätigt' : ''));
+  return 'Steuerkontakt ' + x.k + (x.k === 'NO' ? ' (schließt bei Begrenzung)' : ' (öffnet bei Begrenzung)') +
+         (GERAET[x.g] ? ' · für ' + GERAET[x.g] : ' · Gerät nicht angegeben') + st;   // 29.11.: gesteuertes Geraet (Skript ab v026)
+}
 // Verbraucher = belegte Plaetze 1..4 aus STVCFG [Platz,"Name","IP",Nenn,Fake,abschaltbar,Profil,Typ,"Modell"]
 // plus Messwerte aus STVLIST [Platz,W,an,vonSteuVE,Fehler]
 function verbraucher(){
@@ -463,11 +506,16 @@ function verbraucher(){
   return CFG.P.filter(c => c[0] < 4 && belegt(c[2])).map(c => {
     const l = live[c[0]] || [c[0], 0, -1, 0, 0];
     return {pl:c[0], nm:c[1] || ('Prio ' + (c[0] + 1)), ip:c[2], nenn:c[3] > 0 ? c[3] : NENN0, prio:c[0] + 1, fake:c[4], abs:c[5],
-            prof:c[6], typ:c[7], model:c[8], w:l[1], an:l[2], stv:l[3], err:l[4]};
+            prof:c[6], typ:c[7], model:c[8], w:l[1], an:l[2], stv:l[3], err:l[4], kont:kontVon(c[0])};
   });
 }
 function peerBySki(s){ return PEERS.find(p => s && p.Ski && p.Ski.toLowerCase() === s.toLowerCase()); }
-function slotBySki(s){ return ST.find(x => s && x.PeerSki && x.PeerSki.toLowerCase() === s.toLowerCase() && x.Ip); }
+// 24.11.2026: nach einem HEMS-Neustart fuehrt der Treiber fuer dieselbe SKI noch einen toten Platz (Sme off/error)
+// VOR dem aktiven - find() nahm den toten -> "nicht verbunden" trotz Herzschlag. Jetzt: verbundener Platz zuerst.
+function slotBySki(s){
+  const m = ST.filter(x => s && x.PeerSki && x.PeerSki.toLowerCase() === s.toLowerCase() && x.Ip);
+  return m.find(x => x.Sme === 'done') || m[0];
+}
 function istHm(p){ return !!p && /energymanag|energy manag/i.test(p.Type || ''); }
 function kannGuard(p){ return istHm(p) || /electricitysupply|gridconnection|controlbox/i.test((p.Type || '') + ' ' + (p.Cat || '')); }
 // Wer steuert: HEMS (Tasmota-HEMS) oder Energy Guard (Steuerbox) — aus Fundliste, sonst aus der Kennung im Slot
@@ -539,7 +587,7 @@ $('id_ank').onclick = () => {
   knopfStart($('id_ank'), 'kündigt an …');
   cmd('EEBusAdvertise').then(j => { say(j); knopfMeldung($('id_ank'), j ? '✓ angekündigt' : '✗ Fehler', j ? OK : ROT); });
 };
-// Dateizugriff NUR ueber die Extra-Ports (24.10., Andreas): lesen :82, schreiben :83 — nie /ufsd oder /ufsu auf :80
+// Dateizugriff NUR ueber die Extra-Ports (24.10., meierchen006): lesen :82, schreiben :83 — nie /ufsd oder /ufsu auf :80
 // (Datei-/Verzeichniszugriffe ueber :80 haben schon Neustarts ausgeloest). Port 82 sendet CORS "*".
 const FS82 = (pfad, flash) => 'http://' + location.hostname + ':82/ufs/' + (flash ? 'ffs' : 'sdfs') + pfad;
 function fsSpeichernAls(pfad, flash, name){   // Datei ueber :82 holen und als Download anbieten
@@ -813,7 +861,7 @@ function renderDev(){
   }).join('');
   document.querySelectorAll('[data-trust]').forEach(b => b.onclick = () => trust(b.dataset.trust, b));
 }
-// 31.10. (Andreas): Rueckfrage als Fenster der Seite. Abbrechen ist vorgewaehlt, Eingabetaste und Esc loesen also nichts aus.
+// 31.10. (meierchen006): Rueckfrage als Fenster der Seite. Abbrechen ist vorgewaehlt, Eingabetaste und Esc loesen also nichts aus.
 // Ohne ja-Text ist es eine reine Meldung mit „OK“.
 function frage(kopf, text, ja){
   return new Promise(fertig => {
@@ -844,7 +892,7 @@ async function trust(ski, knopf){
   // Knopf in der Liste wird beim naechsten Zeichnen ersetzt -> Rueckmeldung zusaetzlich im passenden Karten-Knopf
   const kk = neu ? $('eg_ja') : $('eg_nein');
   [knopf, kk].forEach(b => b && knopfStart(b, neu ? 'vertraut …' : 'entzieht …'));
-  // 30.10. (Andreas): Entziehen heisst „bleib weg“ - auch die gemerkte Gegenstelle vergessen und alle Verbindungen trennen,
+  // 30.10. (meierchen006): Entziehen heisst „bleib weg“ - auch die gemerkte Gegenstelle vergessen und alle Verbindungen trennen,
   // sonst ruft die SteuVE selbst wieder an
   cmd('EEBusCsTrust ' + (neu ? ski : '0')).then(j => neu ? j : cmd('EEBusAutoConn -1').then(() => cmd('EEBusDisconnect')).then(() => j)).then(j => {
     say(j);
@@ -869,7 +917,7 @@ function drawFlow(){
   const c = CS || {}, v = verbraucher(), o = [];
   const fs = c.Zustand === 'Failsafe', lim = !!c.Begrenzt, sim = lim && c.EnergyGuard === 'lokal';
   const tr = c.Vertraut || '', p = peerBySki(tr);
-   // 26.10. (Andreas): ohne Fundliste (z. B. nach Neustart, kein Scan) war p leer -> der Kasten zeigte "HEMS verbunden",
+   // 26.10. (meierchen006): ohne Fundliste (z. B. nach Neustart, kein Scan) war p leer -> der Kasten zeigte "HEMS verbunden",
    // obwohl die SteuVE direkt an der Steuerbox haengt. Dann die Kennung aus der Verbindung nehmen (EEBusGuard = Steuerbox).
   const pid = (slotBySki(tr) || {}).PeerId || '';
   const hm = p ? istHm(p) : /hems/i.test(pid);
@@ -879,7 +927,7 @@ function drawFlow(){
   o.push('<defs>' + cols.map(col => `<marker id="${MK(col)}" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="11" refX="9" refY="5" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 Z" fill="${col}"/></marker>`).join('') + '</defs>');
   const stbcol = fs ? '#888' : '#f5d942';
   const stbTxt = fs ? 'Herzschlag aus' : (sim ? 'Simulation (Test)' : (lim ? '§14a aktiv' : 'für SteuVE: keine Vorgabe'));
-   // 26.10. (Andreas): die Kachel HEMS nur, wenn ein EMS/HEMS erkannt ist - bei Direktsteuerung Pfeil direkt zur SteuVE
+   // 26.10. (meierchen006): die Kachel HEMS nur, wenn ein EMS/HEMS erkannt ist - bei Direktsteuerung Pfeil direkt zur SteuVE
   o.push(arrow(hm ? 'M360,96 L360,150' : 'M360,96 L360,232', stbcol, hbOk && !!tr, 3.5));
   $('kette').textContent = hm ? 'Netzbetreiber → FNN-Steuerbox → HEMS (teilt auf) → SteuVE → Verbraucher'
                               : 'Netzbetreiber → FNN-Steuerbox → SteuVE (Direktsteuerung) → Verbraucher';
@@ -895,8 +943,8 @@ function drawFlow(){
     const fz = b < 120 ? 11 : 13;
     tiles += `<rect x="${bx}" y="350" width="${b}" height="78" rx="10" fill="${fill}" stroke="${x.stv ? '#d05a5a' : col}" stroke-width="2"${aus || err ? ' stroke-dasharray="6,4" opacity="0.75"' : ''}/>` +
              `<text x="${cx}" y="374" text-anchor="middle" fill="${col}" font-size="${fz}" font-weight="bold">${icon(x.nm)} ${esc(x.nm)}</text>` +
-             `<text x="${cx}" y="396" text-anchor="middle" fill="#fff" font-size="15" font-weight="bold">${err ? '?' : de(x.w)} W</text>` +
-             `<text x="${cx}" y="416" text-anchor="middle" fill="${x.stv ? '#ff8a80' : '#999'}" font-size="11">${x.fake ? 'Fake · ' : ''}${err ? 'antwortet nicht' : (x.stv ? 'aus · von SteuVE' : (aus ? 'aus' : 'an · Prio ' + x.prio))}</text>`;
+             `<text x="${cx}" y="396" text-anchor="middle" fill="#fff" font-size="15" font-weight="bold">${err ? '?' : (istKont(x) ? 'Kont. ' + kontZust(x.an) : de(x.w) + ' W')}</text>` +
+             `<text x="${cx}" y="416" text-anchor="middle" fill="${x.stv ? '#ff8a80' : '#999'}" font-size="11">${x.fake ? 'Fake · ' : ''}${x.kont && x.kont.k !== '-' ? 'Kontakt ' + x.kont.k + ' · ' : ''}${err ? 'antwortet nicht' : (x.stv ? (x.kont && x.kont.k !== '-' ? 'begrenzt · SteuVE' : 'aus · von SteuVE') : (aus ? 'aus' : 'an · Prio ' + x.prio))}</text>`;
   });
   if (!v.length) {
     tiles = `<text x="360" y="395" text-anchor="middle" fill="#999" font-size="13">${VL === null ? 'Skript steuve_verbraucher nicht geladen' : 'keine Verbraucher eingetragen — Reiter Verbraucher'}</text>`;
@@ -904,7 +952,7 @@ function drawFlow(){
   const ant = fs ? 'Failsafe: ' + W(c.Grenze) : (lim ? (sim ? 'Simulation: ' : 'Anteil SteuVE: ') + W(c.Grenze) : 'Anteil SteuVE: unbegrenzt');
   o.push(`<rect x="260" y="236" width="200" height="24" rx="12" fill="var(--surface-2)" stroke="var(--axis)"/>` +
          `<text x="360" y="252" text-anchor="middle" fill="var(--ink)" font-size="12" font-weight="bold">${ant}</text>`);
-   // 23.10. (Andreas): wie viel vom zugesagten Anteil gerade gebraucht wird - echter Verbrauch der SteuVE / Grenze
+   // 23.10. (meierchen006): wie viel vom zugesagten Anteil gerade gebraucht wird - echter Verbrauch der SteuVE / Grenze
   const nutz = Math.max(0, c.Leistung || 0);
   let nTxt = 'genutzt: ' + W(nutz) + ' (kein Limit)', nCol = 'var(--ink)';
   if ((fs || lim) && c.Grenze > 0) {
@@ -921,12 +969,19 @@ function drawFlow(){
    // 23.10.: "verbunden" nur bei stehender Verbindung (Slot), nicht schon wegen eines juengeren Herzschlags - sonst
    // stand hier "verbunden", waehrend die Pille oben richtig "nicht verbunden" zeigte (HEMS gerade neu gestartet).
   const sl = slotBySki(tr), steht = !!(sl && sl.Sme === 'done');
+   // 19.11.2026 (meierchen006): empfangenen Herzschlag des HEMS bzw. der Steuerbox in der Kachel zeigen (LPC 3.4.3)
+  const hbS = c.HerzschlagS, hbZ = (sl && sl.ZusageS) ? ' (alle ' + sl.ZusageS + ' s)' : '';
+  const hbLine = (!tr || !steht || fs) ? null : ((hbS === undefined || hbS < 0) ? ['kein Herzschlag', '#e05a4a']
+               : ['Herzschlag vor ' + hbS + ' s' + hbZ, hbS <= 30 ? '#37c871' : (hbS < 90 ? '#fab219' : '#e05a4a')]);
   const hmTxt = !tr ? 'weder HEMS noch Energy Guard vertraut' : (direkt ? 'nicht beteiligt (Direktsteuerung)' :
                 ((fs || !steht) ? 'keine Verbindung' : (lim && !sim ? 'teilt zu: ' + W(c.Grenze) : (hbOk ? 'verbunden' : 'wartet auf Herzschlag'))));
   const hmAktiv = !!tr && !direkt;
   if (hm) o.push(`<rect x="270" y="150" width="180" height="58" rx="10" fill="${hmAktiv ? '#4a3015' : '#262626'}" stroke="${hmAktiv ? '#cc6600' : '#666'}" stroke-width="2"/>` +
          `<text x="360" y="174" text-anchor="middle" fill="#fff" font-size="14" font-weight="bold">&#127968; HEMS</text>` +
-         `<text x="360" y="194" text-anchor="middle" fill="#ffcc80" font-size="11">${hmTxt}</text>`);
+         `<text x="360" y="${hbLine && hmAktiv ? 190 : 194}" text-anchor="middle" fill="#ffcc80" font-size="11">${hmTxt}</text>` +
+         (hbLine && hmAktiv ? `<text x="360" y="203" text-anchor="middle" fill="${hbLine[1]}" font-size="9.5">${hbLine[0]}</text>` : ''));
+  // 19.11.2026: bei Direktsteuerung kommt der Herzschlag von der Steuerbox -> dort anzeigen
+  if (direkt && hbLine) o.push(`<text x="360" y="92" text-anchor="middle" fill="${hbLine[1]}" font-size="9.5">${hbLine[0]}</text>`);
   $('flow').innerHTML = o.join('') + tiles;
 }
 function renderUeb(){
@@ -936,14 +991,15 @@ function renderUeb(){
   $('c_r').textContent = c.Begrenzt ? (c.RestS < 0 ? 'unbefristet' : dauer(c.RestS)) : '—';
   $('c_s').textContent = W(c.Leistung);
   $('c_n').textContent = c.Max ? W(c.Max) : 'unbekannt';
-  // 07.11.2026 (Andreas): Einzelkarten je Verbraucher entfernt (stand alles auch in der Tabelle); Farbe steht beim
+  // 07.11.2026 (meierchen006): Einzelkarten je Verbraucher entfernt (stand alles auch in der Tabelle); Farbe steht beim
   // Namen. Spalte M/S = Geraeteart laut Erkennung im Slot (Messgeraet ohne Relais / Schalter), NICHT der Haken
-  // "abschaltbar" (den stellt Andreas im Reiter Verbraucher selbst ein).
+  // "abschaltbar" (den stellt meierchen006 im Reiter Verbraucher selbst ein).
   $('vtab').innerHTML = v.length ? v.map((x, i) => {
     const err = x.err >= 3, col = FARBE[i % FARBE.length][0];
     const ger = x.fake ? '<span class="tag fake">Fake</span> ' + esc(PROF[x.prof] || '?') : esc(x.model || (x.typ === 2 ? 'Gen1' : (x.typ === 1 ? 'Gen2+' : 'unbekannt')));
-    return `<tr><td><span class="sw" style="background:${col};display:inline-block;margin-right:6px"></span>${esc(x.nm)}</td><td style="text-align:center">${artMS(x.typ, x.fake)}</td><td>${ger}</td><td>${esc(x.ip)}</td><td>${W(x.nenn)}</td><td>${esc(x.prio)}</td>` +
-           `<td>${err ? '?' : W(x.w)}</td><td>${x.stv ? '<span class="tag stv">von SteuVE aus</span>' : (x.an === 0 ? 'aus' : (x.an === 1 ? 'an' : '—'))}</td>` +
+    const kt = kontText(x.kont), kcol = x.kont && x.kont.st === -1 ? '#e05a4a' : '#37c871', isK = !!kt;
+    return `<tr><td><span class="sw" style="background:${col};display:inline-block;margin-right:6px"></span>${esc(x.nm)}</td><td style="text-align:center">${isK ? '<span title="Steuerkontakt (Shelly 1, potentialfrei)">K</span>' : artMS(x.typ, x.fake)}</td><td>${ger}${kt ? '<br><span class="note" style="color:' + kcol + '">' + esc(kt) + '</span>' : ''}</td><td>${esc(x.ip)}</td><td>${isK && x.abs ? '<span class="note" title="Steuerkontakt: legt nur einen Kontakt um, zählt nicht zur Nennleistung">– Steuerkontakt</span>' : W(x.nenn)}</td><td>${esc(x.prio)}</td>` +   // 29.11.2026 (meierchen006): Steuerkontakt ohne Nennleistung (Skript ab v025)
+           `<td>${err ? '?' : (istKont(x) ? kontKachel(x.kont.k, x.an) : W(x.w))}</td><td>${istKont(x) ? (x.stv ? '<span class="tag stv">begrenzt · von SteuVE</span>' : 'normal') : (x.stv ? '<span class="tag stv">von SteuVE aus</span>' : (x.an === 0 ? 'aus' : (x.an === 1 ? 'an' : '—')))}</td>` +
            `<td>${x.err ? (err ? 'nein' : 'Aussetzer ' + x.err) : 'ja'}</td></tr>`;
   }).join('') : '<tr><td colspan="9">' + (VL === null ? 'Skript steuve_verbraucher nicht geladen' : 'keine Verbraucher eingetragen — Reiter Verbraucher') + '</td></tr>';
 }
@@ -969,14 +1025,47 @@ function zeileStatus(tr){
   if (md) { md.style.display = fk || !an ? 'none' : ''; }
   const fr = st.querySelector('.fr');
   if (fr) { fr.style.display = an ? 'none' : ''; fr.textContent = fk ? 'frei – IP eintragen' : 'nicht belegt'; }
+  const kk = tr.querySelector('.kk'), istK = !!kk && kk.value !== '-';   // 29.11.2026 (meierchen006): beim Steuerkontakt
+  const gs = st.querySelector('.gs');                                     // statt Testprofil das gesteuerte Geraet
+  if (gs) { gs.style.display = istK && an ? '' : 'none'; }
+  if (pf && istK) { pf.style.display = 'none'; }
+  const nw = tr.querySelector('.nw');   // 29.11.2026 (meierchen006): Steuerkontakt hat keine eigene Nennleistung
+  if (nw) {
+    const k = zeileKontakt(tr);
+    nw.disabled = k;
+    nw.placeholder = k ? '–' : String(NENN0);
+    nw.title = k ? 'Steuerkontakt: legt nur einen Kontakt am Steuereingang um und zählt nicht zur Nennleistung' : '';
+  }
+}
+// 29.11.2026 (meierchen006): wie das Skript ab v025 (kontaktOhneNenn) - NC/NO + abschaltbar + (Fake, Shelly 1 oder Modell
+// noch unbekannt). Ein so eingetragener Platz zaehlt nicht zur Nennleistung, die die SteuVE dem HEMS meldet.
+function zeileKontakt(tr){
+  const kk = tr.querySelector('.kk'), ab = tr.querySelector('.ab'), fk = tr.querySelector('.fk');
+  if (!kk || kk.value === '-' || !ab || !ab.checked) { return false; }
+  const md = tr.dataset.md || '';
+  return (fk && fk.checked) || !md || md === 'antwortet nicht' || istShelly1(md);
+}
+// 21.11.2026: Zelle Steuerkontakt im Formular - nur fuer Shelly 1 (potentialfrei): Kontakt am Geraet NO/NC,
+// Leistung bei Begrenzung, Rueckmeldeeingang. Andere Geraete: Hinweis; ist dort (alt) einer gesetzt, bleibt er sichtbar.
+function kontAn(pl){ const l = Array.isArray(VL) ? VL.find(v => v[0] === pl) : null; return l ? l[2] : -1; }
+function kontZelle(c){
+  if (!Array.isArray(KONT)) { return '<td><span class="note">Skript ab v012</span></td>'; }
+  const k = kontVon(c[0]) || {k:'-', w:0, e:'-'};
+  if (!c[4] && !istShelly1(c[8]) && k.k === '-') { return '<td><span class="note">nur Shelly 1</span></td>'; }
+  const sel = (cls, v, opts, tip) => `<select class="${cls}" title="${tip}">` + opts.map(o => `<option value="${o[0]}"${o[0] === v ? ' selected' : ''}>${o[1]}</option>`).join('') + '</select>';
+  // 21.11.2026 (meierchen006): Auswahl NC/NO und Kachel Kont. gleich gross
+  return '<td style="text-align:center">' + sel('kk', k.k, [['-', '– kein'], ['NC', 'NC'], ['NO', 'NO']],
+           'Steuereingang des Geräts: NC = normal geschlossen, öffnet bei Begrenzung (Relais aus); NO = normal offen, schließt bei Begrenzung (Relais ein)')
+           .replace('<select ', '<select style="box-sizing:border-box;width:72px;height:28px" ') +
+         (k.k !== '-' ? '<br>' + kontKachel(k.k, kontAn(c[0])) : '') + '</td>';   // 21.11.2026: Kachel nur bei NC/NO   // 21.11.2026 (meierchen006): kein Rueckmeldeeingang am Shelly 1 - Bestaetigung nur ueber das Zuruecklesen des Relais
 }
 function renderShForm(){
-  if (!CFG) { $('shtab').innerHTML = '<tr><td colspan="8">' + (VL === null ? 'Skript steuve_verbraucher nicht geladen' : 'lädt …') + '</td></tr>'; return; }
+  if (!CFG) { $('shtab').innerHTML = '<tr><td colspan="9">' + (VL === null ? 'Skript steuve_verbraucher nicht geladen' : 'lädt …') + '</td></tr>'; return; }
   $('simmode').value = String(CFG.Mode || 0);
   const z = c => {
     const m = c[0] === 4;
     const md = c[8] ? '<b>' + esc(c[8]) + '</b>' : (c[7] === 2 ? 'Gen1' : (c[7] === 1 ? 'Gen2+' : 'noch nicht erkannt'));
-    return `<tr data-pl="${c[0]}"><td><span class="prio${m ? ' m' : ''}">${m ? 'Melder' : 'Prio ' + (c[0] + 1)}</span></td>` +
+    return `<tr data-pl="${c[0]}" data-md="${esc(c[8] || '')}"><td><span class="prio${m ? ' m' : ''}">${m ? 'Melder' : 'Prio ' + (c[0] + 1)}</span></td>` +
       `<td class="c"><input type="checkbox" class="fk"${c[4] ? ' checked' : ''} title="Fake = simuliert, nichts geht an das Gerät"></td>` +
       `<td class="ipz"><input type="text" class="ip" value="${esc(c[2] === '0.0.0.0' ? '' : c[2])}" placeholder="0.0.0.0 = frei"></td>` +
       `<td><input type="text" class="nm" value="${esc(c[1])}" maxlength="15" placeholder="${m ? 'Name des Melders' : 'Name des Verbrauchers'}"></td>` +
@@ -984,14 +1073,17 @@ function renderShForm(){
          : `<td><input type="text" class="nw" value="${c[3] > 0 ? c[3] : ''}" placeholder="${NENN0}" inputmode="numeric"> W</td>` +
            (nurMessTyp(c[7]) && !c[4]
              ? `<td class="c"><input type="checkbox" class="ab" disabled title="Messgerät ohne Relais – kann nicht abschalten"><br><span class="note">Messgerät</span></td>`
-             : `<td class="c"><input type="checkbox" class="ab"${c[5] ? ' checked' : ''}></td>`)) +
-      `<td class="st"><span class="md">${md}</span><span class="fr">nicht belegt</span>${m ? '' : profSel(c[6] || 4)}</td>` +
+             : `<td class="c"><input type="checkbox" class="ab"${c[5] ? ' checked' : ''}></td>`) + kontZelle(c)) +
+      `<td class="st"><span class="md">${md}</span><span class="fr">nicht belegt</span>${m ? '' : profSel(c[6] || 4)}` +
+      `${m || !Array.isArray(KONT) ? '' : '<br>' + gerSel((kontVon(c[0]) || {g:'-'}).g)}</td>` +   // 29.11.: gesteuertes Geraet beim Steuerkontakt
       `<td><button class="btn pr" data-pl="${c[0]}">prüfen</button></td></tr>`;
   };
   $('shtab').innerHTML = CFG.P.filter(c => c[0] < 4).map(z).join('');
   $('meldtab').innerHTML = CFG.P.filter(c => c[0] === 4).map(z).join('');
   document.querySelectorAll('#shtab tr, #meldtab tr').forEach(tr => {
     tr.querySelectorAll('input,select').forEach(e => e.addEventListener('input', () => { SHDIRTY = true; zeileStatus(tr); shSum(); }));
+    const kk = tr.querySelector('.kk'), abx = tr.querySelector('.ab');   // Steuerkontakt wirkt nur, wenn abschaltbar
+    if (kk && abx) { kk.addEventListener('change', () => { if (kk.value !== '-') { abx.checked = true; } zeileStatus(tr); shSum(); }); }   // 29.11.: Nennleistung sperren/freigeben
     tr.querySelector('.fk').addEventListener('change', () => {
       const fk = tr.querySelector('.fk').checked, ipe = tr.querySelector('.ip'), pl = +tr.dataset.pl;
       const pf = tr.querySelector('.pf'); if (pf && fk) { pf.value = profAusName(tr.querySelector('.nm').value); }   // Profil nach dem Namen vorschlagen
@@ -1026,7 +1118,9 @@ function shSum(){
   let s = 0, n = 0;
   document.querySelectorAll('#shtab tr[data-pl]').forEach(tr => {
     if (!belegt(tr.querySelector('.ip').value)) { return; }
-    const nw = parseInt(tr.querySelector('.nw').value, 10); s += nw > 0 ? nw : NENN0; n++;
+    n++;
+    if (zeileKontakt(tr)) { return; }   // 29.11.2026 (meierchen006): Steuerkontakt zaehlt nicht (Skript ab v025)
+    const nw = parseInt(tr.querySelector('.nw').value, 10); s += nw > 0 ? nw : NENN0;
   });
   $('shsum').textContent = n + ' von 4 belegt · Nennleistung gesamt (an das HEMS): ' + de(s) + ' W' + (SHDIRTY ? ' · NICHT gespeichert' : '');
 }
@@ -1069,6 +1163,26 @@ async function shSpeichern(){
     }
     if (!ok) { fehl.push((pl < 4 ? 'Prio ' + (pl + 1) : 'Melder') + ': ' + (j ? JSON.stringify(j) : 'keine Antwort')); }
   }
+  // 21.11.2026: Steuerkontakt je Platz (STVKONT p,NO|NC|-,W,NO|NC|-) - nur wenn geaendert
+  for (const tr of zeilen) {
+    const pl = +tr.dataset.pl, kk = tr.querySelector('.kk');
+    if (pl >= 4 || !kk) { continue; }
+    const kw = 0, ke = '-';   // 21.11.2026: keine Leistung, kein Rueckmeldeeingang beim Steuerkontakt
+    const alt = kontVon(pl) || {k:'-', w:0, e:'-'};
+    const gs = tr.querySelector('.gs'), gv = kk.value === '-' ? '-' : (gs ? gs.value : alt.g);   // 29.11.: gesteuertes Geraet
+    if (alt.k === kk.value && alt.e === ke && alt.g === gv) { continue; }
+    gesendet++;
+    b.textContent = 'speichert Steuerkontakt Prio ' + (pl + 1) + ' …';
+    let j = null;
+    for (let v = 0; v < 4; v++) {
+      j = await cmd('STVKONT ' + [pl + 1, kk.value, kw, ke, gv].join(','));   // 29.11.: 5. Feld gesteuertes Geraet (Skript ab v026)
+      if (j && j.STVKONT) { break; }
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    const neu = j && Array.isArray(j.STVKONT) ? j.STVKONT.find(x => x[0] === pl) : null;
+    if (!neu || kontNorm(neu[1], false) !== kk.value) { fehl.push('Prio ' + (pl + 1) + ' Steuerkontakt: ' + (j ? JSON.stringify(j) : 'keine Antwort')); }
+    else { KONT = j.STVKONT; }
+  }
   if (fehl.length) { knopfMeldung(b, '✗ nicht alles gespeichert', '#e05a4a'); }
   else if (!gesendet) { knopfMeldung(b, 'nichts geändert', '#898781'); }
   else { knopfMeldung(b, '✓ ' + gesendet + ' gespeichert', ''); }
@@ -1089,8 +1203,9 @@ $('simmode').onchange = () => {
   });
 };
 function ladeCfg(form){
-  return cmd('STVCFG').then(j => {
+  return Promise.all([cmd('STVCFG'), cmd('STVKONT')]).then(([j, k]) => {
     if (j && j.STVCFG && Array.isArray(j.STVCFG.P)) { CFG = j.STVCFG; }
+    KONT = (k && Array.isArray(k.STVKONT)) ? k.STVKONT : null;   // altes Skript: keine Steuerkontakte
     if (form || !SHDIRTY) { renderShForm(); }
     render();
   });
@@ -1181,7 +1296,7 @@ function renderKopf(){
   let h = chip(zcls, '<b>Zustand</b> ' + esc(ztxt)) +
     chip(!c.Vertraut ? 'cr' : (sl && sl.Sme === 'done' ? 'ok' : 'wa'), '<b>' + (c.Vertraut ? egName(c.Vertraut) : 'Energy Guard / HEMS') + '</b> ' +
          (!c.Vertraut ? 'keiner vertraut' : esc((sl ? sl.Ip : '…' + c.Vertraut.slice(-4)) + (sl && sl.Sme === 'done' ? ' verbunden' : ' nicht verbunden')))) +
-    chip(c.HerzschlagS < 0 ? 'wa' : (c.HerzschlagS <= 30 ? 'ok' : (c.HerzschlagS < 90 ? 'wa' : 'cr')),   /* 23.10. Andreas: bis 30 s gruen, bis 89 s gelb, ab 90 s rot */ '<b>Herzschlag</b> ' + (c.HerzschlagS < 0 ? 'noch keiner' : 'vor ' + dauer(c.HerzschlagS))) +
+    chip(c.HerzschlagS < 0 ? 'wa' : (c.HerzschlagS <= 30 ? 'ok' : (c.HerzschlagS < 90 ? 'wa' : 'cr')),   /* 23.10. meierchen006: bis 30 s gruen, bis 89 s gelb, ab 90 s rot */ '<b>Herzschlag</b> ' + (c.HerzschlagS < 0 ? 'noch keiner' : 'vor ' + dauer(c.HerzschlagS))) +
     chip(VL === null ? 'wa' : (ok === v.length ? 'ok' : 'cr'), '<b>Verbraucher</b> ' + (VL === null ? 'Skript fehlt' : ok + '/' + v.length +
          (v.some(x => x.fake) ? ' · ' + v.filter(x => x.fake).length + ' Fake' : '')));
   if (c.Abgewiesen) { h += chip('wa', '<b>Abgewiesen</b> ' + c.Abgewiesen + ' (' + esc(c.AbgewiesenVon) + ')'); }
@@ -1274,7 +1389,7 @@ document.querySelectorAll('.tabs:not(.subt) button').forEach(b => b.onclick = ()
   if (b.dataset.t === 'hm') { ladeHm(); }
   if (b.dataset.t === 'stat') { statZeigen(); }   // 09.11.
 });
-// ---- 09.11.2026 (Andreas): Reiter Status wie SMGW-Leser/HEMS. Nur lesen (Status 1/2/4/5/11, TinyC, UfsSize/UfsFree, EEBusStatus),
+// ---- 09.11.2026 (meierchen006): Reiter Status wie SMGW-Leser/HEMS. Nur lesen (Status 1/2/4/5/11, TinyC, UfsSize/UfsFree, EEBusStatus),
 // nacheinander. Bewusst NICHT: WLAN-Name, MAC, Hostname, SKI.
 const ST_SEITE = 'Stand 09.11.2026';
 let ST_LAEUFT = false;
@@ -1336,7 +1451,7 @@ $('theme').onclick = () => {
 document.querySelector('.tabs button').click();
 render();
 poll();
-// 06.11. (Andreas): Kopf wie HEMS - Adresse unter dem Logo, Datum · Uhrzeit · läuft seit x h, jede Sekunde.
+// 06.11. (meierchen006): Kopf wie HEMS - Adresse unter dem Logo, Datum · Uhrzeit · läuft seit x h, jede Sekunde.
 // Laufzeit aus Status 11 (alle 60 s), dazwischen zählt der Browser weiter.
 var UP_S = -1, UP_AT = 0;
 function kopfZeit(){

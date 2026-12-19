@@ -5,7 +5,10 @@
 // inside firmware (TinyC scripts and other plugins) to invoke at full
 // native speed. See the TC_EXPORT struct + pFUNC_GET_TINYC_EXPORTS
 // selector below for the discovery contract.
-enum {MODULE_TYPE_SENSOR, MODULE_TYPE_LIGHT, MODULE_TYPE_ENERGY, MODULE_TYPE_DRIVER, MODULE_TYPE_BLIB};
+// MODULE_TYPE_TCB: pure DATA, no code. The body behind the 128-byte header is a TinyC
+// bytecode file (.tcb) that the TinyC loader runs straight from the mapped flash
+// (see Plugin_find_data() in xdrv_123_plugins.ino). Never initialised, never called.
+enum {MODULE_TYPE_SENSOR, MODULE_TYPE_LIGHT, MODULE_TYPE_ENERGY, MODULE_TYPE_DRIVER, MODULE_TYPE_BLIB, MODULE_TYPE_TCB};
 enum {ARCH_ESP8266, ARCH_ESP32,ARCH_ESP32_RV,ARCH_ESP32_P4};
 #endif
 
@@ -77,6 +80,7 @@ typedef enum {
   TC_ARG_BUF   = 3,    // char[] / int[] — passed as (void *ptr, int len)
                        // counts as TWO args at the TinyC call site.
   TC_ARG_REF   = 4,    // int& / float& — out-param, callee writes through.
+  TC_ARG_BUF_RW = 5,   // like TC_ARG_BUF, but the (byte) contents are copied back into the TinyC array after the call (result buffer)
 } TC_ARG_TYPE;
 
 #define TC_MAX_ARGS 8
@@ -126,6 +130,16 @@ typedef struct {
   void *constpvCreatedTask;
   uint32_t xCoreID;
 } TASKPARS;
+
+// MCPWM (6PWM, complementary pairs with dead time) for plugins: jt[219] ext_call 14..17. MUST live in RAM (calloc), never PROGMEM.
+// pin[0..5] = U high, U low, V high, V low, W high, W low (-1 = phase unused). dead_ns: dead time per edge.
+typedef struct {
+  int8_t pin[6];
+  uint8_t unit;        // MCPWM group 0 or 1 (S3: two groups = two motors)
+  uint8_t pad;
+  uint16_t dead_ns;
+  uint32_t freq_hz;    // PWM frequency, default 20000
+} MCPWM_CFG;
 
 typedef struct {
   int8_t mclk;

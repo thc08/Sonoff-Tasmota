@@ -12,7 +12,7 @@ export class CodeGenError extends Error {
 }
 
 // Well-known callback function names — auto-detected by compiler
-const CALLBACK_NAMES = ['JsonCall', 'WebCall', 'WebPage', 'WebUI', 'WebOn', 'EverySecond', 'Every100ms', 'Every50ms', 'EveryLoop', 'UdpCall', 'TaskLoop', 'CleanUp', 'TouchButton', 'HomeKitWrite', 'MatterInvoke', 'Event', 'OnExit', 'Command', 'OnMqttConnect', 'OnMqttDisconnect', 'OnWifiConnect', 'OnWifiDisconnect', 'OnTimeSet', 'OnInit', 'BootInit'];
+const CALLBACK_NAMES = ['JsonCall', 'WebCall', 'WebPage', 'WebUI', 'WebOn', 'EverySecond', 'Every100ms', 'Every50ms', 'EveryLoop', 'UdpCall', 'TaskLoop', 'CleanUp', 'TouchButton', 'HomeKitWrite', 'MatterInvoke', 'Event', 'OnExit', 'Command', 'OnMqttConnect', 'OnMqttDisconnect', 'OnMqttData', 'OnWifiConnect', 'OnWifiDisconnect', 'OnTimeSet', 'OnInit', 'BootInit'];
 
 // Built-in functions mapped to syscalls
 const BUILTINS = {
@@ -65,6 +65,8 @@ const BUILTINS = {
     'bleSppRead':       { syscall: Syscall.BLE_SPP_READ,    args: 2, returns: true, strArgs: [0], intArgs: [1] },
     'bleSppWrite':      { syscall: Syscall.BLE_SPP_WRITE,   args: 3, returns: true, constArgs: [0], strArgs: [1], intArgs: [2] },
     'bleSppClose':      { syscall: Syscall.BLE_SPP_CLOSE,   args: 0, returns: true },
+    'bleAdvRaw':        { syscall: Syscall.BLE_ADV_RAW,     args: 4, returns: true, strArgs: [0, 1], intArgs: [2, 3] },
+    'bleAdvBusy':       { syscall: Syscall.BLE_ADV_BUSY,    args: 0, returns: true },
     'bleGattDump':      { syscall: Syscall.BLE_GATT_DUMP,   args: 3, returns: true, strArgs: [0, 2], intArgs: [1] },
 
     // BLE GATT server (peripheral): bleServer()/bleService()/bleChar()/bleServerStart() to set up,
@@ -5704,6 +5706,15 @@ export class CodeGenerator {
         const callbacks = [];
         for (const [name, info] of this.functions) {
             if (info.address < 0) continue;
+            // Guard against a forgotten CALLBACK_NAMES entry: the firmware looks callbacks up
+            // by name, so a function that is not in the table is silently never called.
+            // Warn about names that look like a callback (On*/Every*) but are not known ones.
+            if (/^(On[A-Z]|Every)/.test(name) && !CALLBACK_NAMES.includes(name) && !this.spawnTargets.has(name)) {
+                this.warnings.push(
+                    `function '${name}' looks like a callback, but the firmware does not call a function of that name ` +
+                    `(known: ${CALLBACK_NAMES.filter(n => /^(On[A-Z]|Every)/.test(n)).join(', ')}). ` +
+                    `If it is a normal function, ignore this; if it should be a callback, check the spelling.`);
+            }
             // Include if it's a known callback name OR was referenced by spawnTask/killTask/taskRunning
             if (CALLBACK_NAMES.includes(name) || this.spawnTargets.has(name)) {
                 callbacks.push({ name, address: info.address });

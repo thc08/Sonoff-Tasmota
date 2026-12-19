@@ -95,6 +95,15 @@ const char WIFI_HOSTNAME[] = WIFI_DEFAULT_HOSTNAME;    // Override by user_confi
 #error "Please add missing flashmode definition in the lines above!" // could be upcoming octal modes
 #endif // value check of CONFIG_TASMOTA_FLASHMODE
 
+// ESP32-S3 PSRAM mode is selected at compile time (variants 'qio_qspi' and 'qio_opi')
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+#if defined(CONFIG_SPIRAM_MODE_OCT)
+  #define D_TASMOTA_PSRAMMODE "OPI"
+#elif defined(CONFIG_SPIRAM_MODE_QUAD)
+  #define D_TASMOTA_PSRAMMODE "QSPI"
+#endif
+#endif // CONFIG_IDF_TARGET_ESP32S3
+
 /*********************************************************************************************\
  * ESP8266 specific parameters
 \*********************************************************************************************/
@@ -170,6 +179,11 @@ const char WIFI_HOSTNAME[] = WIFI_DEFAULT_HOSTNAME;    // Override by user_confi
   #define TASMOTA_ARCH              "esp32s3"
 #elif CONFIG_IDF_TARGET_ESP32S31
   #define TASMOTA_ARCH              "esp32s31"
+  #if defined(USE_UFILESYS) && !defined(NO_USB_S31_MSC)   // -DNO_USB_S31_MSC: SDK variants without the TinyUSB host (custom_sdkconfig rebuilds)
+  #ifndef USE_USB_HOST_MSC
+  #define USE_USB_HOST_MSC                         // ESP32-S31: the USB-A host port (High-Speed) carries a flash drive as file system /usb, see xdrv_98_usb_s31_msc.ino
+  #endif
+  #endif
 #else
   #define TASMOTA_ARCH              "esp32"
 #endif

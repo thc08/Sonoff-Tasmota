@@ -1,0 +1,2459 @@
+// @name: SMGW-Leser
+// ============================================================================
+// slot0-smgw_1.1.11.tc - Smart Meter Gateway ueber die HAN-Schnittstelle auslesen
+// Version 1.1.11 (18.12.2026): Logbuch sichern (Anlass: Forum - beim Gateway eines Nutzers hat der Messstellenbetreiber per
+//                             Fernbefehl Profile abgeschaltet; was im Gateway liegt, ist nicht sicher - nur SD + FTP).
+//                             1. FTP-Sicherung nimmt /smgw_logbuch.txt (nur wenn gewachsen/geaendert, Groesse in Zeile 4 von
+//                                /smgw_ftp.pos) und /smgw_logbuch_bis.txt mit. SMGWFtp sync sendet das Logbuch immer.
+//                             2. SMGWFtp restore holt beide zurueck, wenn das Logbuch auf dem Server groesser ist.
+//                             3. Tag der letzten gelungenen Sicherung in Zeile 5 von /smgw_ftp.pos (Status "ftpok"). Ist sie
+//                                aelter als 2 Tage: einmal am Tag Warnzeile im Log, MQTT "FTP_ok":0 (sonst 1).
+//                             4. Logbuch automatisch: ab 01:00, wenn der letzte Logbuch-Stand 7 oder mehr Tage hinter gestern
+//                                liegt (danach 02:00 sichert die FTP-Sicherung es). Nur wenn das Logbuch schon einmal von Hand
+//                                heruntergeladen wurde (das erste Herunterladen dauert lange, das bleibt eine bewusste Aktion).
+// Version 1.1.10 (18.12.2026): Logbuch - ein Tag ohne Eintraege bricht nicht mehr ab. Das Gateway antwortet dann mit
+//                             "Keine Daten vorhanden." und ohne Tabelle (Forum, PPC-Gateway, Tag 30.08.2025); bis 1.1.9
+//                             galt das als "Antwort ohne Logbuch-Tabelle" und das Herunterladen hoerte an diesem Tag auf.
+//                             Jetzt zaehlt der Tag mit 0 Eintraegen (Logzeile "keine Eintraege"), es geht beim Folgetag weiter.
+//                             Fehlt die Tabelle aus einem anderen Grund, bricht er wie bisher ab.
+// Version 1.1.9 (17.12.2026): Zaehlerstaende per MQTT (JsonCall) - Zaehler 1, letzte Viertelstunde von heute, im Telemetrie-
+//                             Block "SMGW": Zeit, Bezug_kWh (1.8.0), Einspeisung_kWh (2.8.0), Leistung_Bezug_W und
+//                             Leistung_Einspeisung_W (Mittel der letzten Viertelstunde = Differenz zur Viertelstunde davor x 4).
+//                             Das Gateway liefert keine Momentanleistung. Nach dem Start aus /smgw_heute.txt vorbelegt; fehlende
+//                             Werte (z. B. keine Einspeisung) werden weggelassen.
+// Version 1.1.8 (08.12.2026): Tageszeile auch, wenn das Gateway nur EINEN der beiden Werte liefert (z. B. nur Bezug 1.8.0, keine
+//                             Einspeisung 2.8.0). Bis 1.1.7 kam eine Viertelstunde nur mit BEIDEN Werten in /smgw_tage.txt -
+//                             ohne Einspeisung entstand die Datei nie: "gespeichert bis" leer, Seite ohne Daten, und nach jedem
+//                             Neustart holte der Leser ab 01.01.2024 neu und schrieb die Tage ein zweites Mal in die Monatsdatei
+//                             (Anlass: Forum, Gateway ohne 2.8.0). Jetzt: Anfang/Ende bevorzugt aus Viertelstunden mit beiden
+//                             Werten, sonst aus denen mit einem Wert; fehlende Felder bleiben leer. Steht der Tag schon in der
+//                             Monatsdatei (letzte Zeile gleich oder spaeter), wird er dort nicht noch einmal angehaengt.
+// Version 1.1.7 (06.12.2026): Bis 15 s auf die erste Antwort des Gateways warten (vorher 3 s = TC_TLS_IDLE_MS der Firmware).
+//                             Anlass: ein Gateway im Forum antwortet langsamer als 3 s -> Diagnose Stufe 3, obwohl tlsConnect ok.
+//                             Nach der Diagnosezeile neue Zeile mit der Wartezeit bis zum ersten Byte; ab 2 s Zeile 'Antwort nach .. ms'.
+// Version 1.1.6 (23.11.2026): Logbuch-Nachricht nicht mehr nach 230 Zeichen abgeschnitten (Meldung 10165 endete bei
+//                             "an den Marktteilnehmer m"). Nachricht jetzt bis 470 Zeichen (lbTxt 480, Auszug X 520, Zeile lbZ 620).
+//                             Bereits gespeicherte Tage bleiben gekuerzt; nur neu geladene Tage sind vollstaendig.
+// Version 1.1.5 (21.11.2026): Firmware-Verlauf /smgw_fw_verlauf.txt (je Versionswechsel Datum + Version). Logbuch des Gateways (Luecke 20.11. 18:30 klaeren - war ein Neustart des Gateways).
+//                             SMGWLogbuch laedt es NUR bei Bedarf Tag fuer Tag (Gateway liefert je Abfrage hoechstens 100 Eintraege)
+//                             nach /smgw_logbuch.txt (+ _heute), ohne die Anmeldungen des Lesers; Stand in /smgw_logbuch_bis.txt,
+//                             Status "lbbis/lbzeit/lbn/lbaktiv/lbfehler". Rohabfrage "SMGWLogbuch action=..log..&.." nur mit "log"
+//                             im Aktionsnamen, nie logout, kein tkn.
+// Version 1.1.4 (19.11.2026): Rohantwort von SMGWTestTag heisst jetzt /smgw_testtag.secret statt /smgw_testtag.html - sie enthaelt die
+//                             Zaehlerkennung, und Port 82 gibt jede Datei ohne Anmeldung heraus ausser solchen auf .secret.
+//                             Ansehen nur noch angemeldet (Tasmota-Dateimanager) oder per Kartenleser. Eine alte /smgw_testtag.html
+//                             wird beim Start geloescht.
+// Version 1.1.3 (16.11.2026): Status "nach":1, solange Tage bis gestern fehlen (Erstabruf / Nachholen). Slot 2 (Boersenpreise)
+//                             wartet darauf - Ursache der verlorenen ersten Datentage am 16.11.: nur 4 offene Dateien fuer alle
+//                             Slots (TC_MAX_FILE_HANDLES), Slot 2 hielt 2 davon beim Preis-Download, Slot 0 bekam keine Monatsdatei
+//                             ("SD: Monatsdatei nicht beschreibbar") und hakte den Tag bis 1.1.1 trotzdem ab. Reihenfolge:
+//                             erst Gateway-Daten (Slot 0), dann Boersenpreise/Kosten (Slot 2).
+// Version 1.1.2 (16.11.2026): SD-Schreibfehler: 3x nachfassen, Tag bei Fehler NICHT abhaken (vorher verloren).
+// Version 1.1.2 (16.11.2026): Suchstand im Status - vor dem ersten Messwert zeigt die Seite "sucht erste Daten, geprueft bis ..."
+//                             ("such" in /smgw_status.txt, alle 50 leeren Tage; Rueckmeldung: "ich sehe nicht wie weit der Abruf ist").
+// Version 1.1.1 (16.11.2026): keine 10-min-Pause mehr zwischen den Nachhol-Sitzungen (Rueckmeldung: "Das Gateway braucht die Pause nicht";
+//                             Erstabruf 16.11. lief 400 Tage am Stueck ohne Sperre). Der Leser holt ohne Unterbrechung weiter.
+// Version 1.1.0 (16.11.2026): zwei Zaehler (Zugang 2) - entstanden aus den Arbeitsstaenden v027/v028 (15.11.), Basis 1.0.0 (13.11.2026).
+// v028: neue Bezeichnung von Zaehler 2 sofort im Status (vorher erst beim naechsten Abruf - 15.11.: Reiter blieb "Test"). Teil des SMGW-Lesers (Slot 0 slot0-smgw, Slot 1 slot1-smgwweb, Erweiterung
+// Slot 2 slot2-smgwkosten, Seiten smgw.html und smgw_kosten.html); Bau- und Bedienungsanleitung im selben Ordner.
+// ============================================================================
+//
+// WAS: holt die amtlichen 15-Minuten-Zaehlerstaende (Bezug 1-0:1.8.0, Einspeisung
+//      1-0:2.8.0) aus dem Gateway und legt sie auf der SD-Karte ab. Dashboard /smgw.
+//
+// NETZ: Gateway (Vorgabe PPC) 192.168.1.200 (HTTPS, TLS 1.2 ECDHE-ECDSA P-256), einstellbar (SMGWHost/Port/Pfad).
+//       Dieses Geraet hat dafuer auf dem LAN eine feste Adresse im selben Netz (z. B. 192.168.1.21, ohne
+//       Gateway), das WLAN laeuft normal.
+//
+// ABLAUF EINER SITZUNG (alles auf EINER TLS-Verbindung, keep-alive):
+//   1. GET  /cgi-bin/hanservice.cgi            -> 401 mit Digest-Nonce
+//   2. GET  mit Authorization: Digest (MD5)    -> 200, Cookie "session", Token tkn
+//   3. POST tkn=..&action=meterform            -> Zaehler-Kennung mid
+//   4. POST tkn=..&action=showMeterValues&mid=..&from=TAG&to=TAG  (je Tag, neuer tkn
+//      aus jeder Antwort). Geliefert werden die Viertelstunden 00:00 bis 23:45 des Tages (v025: geprueft
+//      an 286 Tagen); Tag ohne Werte -> "Keine Z&auml;hlerdaten vorhanden".
+//   5. POST tkn=..&action=logout
+//   Nach der Anmeldung reicht das Cookie; jede Anfrage geht genau EINMAL raus.
+//
+// ⚠️ SPERRE: das Gateway sperrt nach "zu vielen fehlgeschlagenen Anmeldeversuchen"
+//    (beobachtet: 5 min Sperre). Deshalb: pro Sitzung genau eine Anmeldung,
+//    nach jedem Fehler mindestens 60 min Pause, nach abgelehnter Anmeldung 12 h.
+//
+// DATEIEN (SD-Karte):
+//   /smgw_zugang.secret     Zeile 1 Benutzer, Zeile 2 Passwort, Zeile 3 Identifikationsnummer (optional, v012) (ueber die Seite gesetzt, Slot 1)
+//   /smgw_cfg.txt        "takt <min>", "versatz <min>", "ftpzeit HH:MM", "host <IP>", "port <n>", "pfad </...>" je eine Zeile (optional; takt 0 = nur Tagesabruf)
+//   /smgw_JJJJ-MM.txt    je Viertelstunde: "JJJJ-MM-TT hh:mm<TAB>1.8.0<TAB>2.8.0"
+//   /smgw_tage.txt       je Tag: "JJJJ-MM-TT<TAB>Bezug Anfang<TAB>Bezug Ende<TAB>
+//                        Einsp. Anfang<TAB>Einsp. Ende<TAB>Anzahl Viertelstunden"
+//                        (Anfang = erster Wert, normal 00:00; Ende = letzter Wert des Tages, normal 23:45 -
+//                        die Seiten nehmen fuer den Tagesverbrauch den Anfang des Folgetages)
+//   /smgw_heute.txt      wie Monatsdatei, nur heute (nur bei takt > 0)
+//   /smgw.html           Dashboard
+//   v027 ZWEITER ZAEHLER (z. B. Waermepumpe, §14a Modul 2), nur wenn /smgw_zugang2.secret da ist:
+//   /smgw_zugang2.secret Zeile 1 Benutzer, Zeile 2 Passwort, Zeile 3 Bezeichnung (ueber die Seite, Slot 1)
+//   /smgw2_JJJJ-MM.txt, /smgw2_tage.txt, /smgw2_heute.txt, /smgw2_leer.txt  wie oben, nur Zaehler 2
+//   Ablauf: Zugang 1 anmelden/lesen/abmelden, 5 s Pause, Zugang 2 anmelden/lesen/abmelden - nie gleichzeitig.
+//   Fehler, Wartezeit und Stand je Zaehler getrennt. Zertifikat gilt nur fuer Zugang 1 (fuer Zugang 2 abgeschaltet).
+//   Status: Unterobjekt "z2" in /smgw_status.txt. Die FTP-Sicherung nimmt Zaehler 2 (noch) nicht mit.
+//   Werte bleiben TEXT wie vom Gateway (4 Nachkommastellen) - kein float (7 Stellen
+//   reichen fuer 4013.1638 nicht).
+//
+// KONSOLE: SMGW           Status
+//          SMGWAbruf      Abruf jetzt (Sperrzeit nach Fehler bleibt bestehen!)
+//          SMGWTakt <min> Heute-Abruf alle <min> Minuten nach der Uhr (0 = aus, mindestens 15)
+//          SMGWVersatz <min> Abstand nach dem Viertelstundenende (0..14, Vorgabe 2)
+//          SMGWFrei       Fehler-Wartezeit aufheben (nur bewusst benutzen)
+//          SMGWFtpZeit <HH:MM> Uhrzeit der taeglichen FTP-Sicherung (Vorgabe 02:00) - v010
+//          SMGWLogbuch    Logbuch des Gateways herunterladen (Tag fuer Tag ab dem letzten Stand, nur bei Bedarf) - 1.1.5
+//          SMGWLogbuch neu   alles neu ab dem ersten Tag mit Messwerten
+//          (1.1.11: zusaetzlich automatisch ab 01:00, wenn der Stand 7 Tage oder mehr zurueckliegt)
+//          SMGWLogbuch action=..log..&..  Rohabfrage zum Erkunden -> /smgw_lbroh.secret, Feldnamen ins Log
+// ============================================================================
+
+#define GW_HOST    "192.168.1.200"
+#define GW_PATH    "/cgi-bin/hanservice.cgi"
+#define START_TAG  "2024-01-01"     // v024: fruehester Tag fuer den Erstabruf (§14a EnWG ab 01.01.2024); Tage ohne Werte davor werden uebersprungen
+#define MAX_TAGE   400              // Notbremse: Tage je Sitzung beim Nachholen (v006: alles in einem Durchgang)
+#define K_TS       "</td id='table_mevervalues_col_status'>"   // so (mit Tippfehler) im Gateway-HTML
+
+// ── Zugang + Sitzung ────────────────────────────────────────────────────────
+char user[96];
+char pass[96];
+char realm[64];
+char nonce[96];
+char opaque[96];
+char cookie[160];
+char tkn[200];
+char mid[200];
+
+// ── Puffer (gross -> global, siehe TinyC-Stapelgrenze) ─────────────────────
+char B[3400];          // Lesefenster fuer die Auswertung
+char B2[3400];         // Hilfspuffer zum Abschneiden
+char T[1100];          // ein gelesener Block
+char W[1100];          // Web-Ausgabe (eigener Puffer, TaskLoop kann parallel lesen)
+char X[520];           // Auszug (1.1.6: 300 -> 520 fuer lange Logbuch-Nachrichten)
+char line[640];        // Kopfzeile
+char req[900];         // Anfrage
+char post[480];        // POST-Inhalt
+char L[200];           // Dateizeile
+char SB[1200];         // Status-JSON fuer /smgw_status.txt (v027: 700 -> 1200 wegen "z2")
+char md_in[480];
+char md_bin[20];
+char md_hex[40];
+char ha1[40];
+char ha2[40];
+char rsp[40];
+char cnon[24];
+
+// ── Tageswerte (Viertelstunde q = 0..95, q = 96 = 00:00 des Folgetages) ────
+char vb18[1600];       // je Viertelstunde 16 Zeichen
+char vb28[1600];
+int  hv18[97];
+int  hv28[97];
+char tsCur[24];
+char vCur[24];
+int  qCur = -1;
+char tagA[12];         // abgefragter Tag
+char tagB[12];         // Folgetag
+
+// ── Zustand ─────────────────────────────────────────────────────────────────
+char letzterTag[12];   // letzter vollstaendig gespeicherter Tag
+char heute[12];
+char gestern[12];
+char tagLauf[12];      // laufender Tag der Nachhol-Schleife (global: lokale char[] im Block gehen nicht)
+char startTag[] = "2024-01-01";   // = START_TAG; als Feld, weil #define-Strings als Argument leer ankommen
+char okZeit[24];       // letzte erfolgreiche Sitzung
+char errText[120];
+char errZeit[24];
+int  takt = 0;         // Minuten, 0 = aus
+int  versatz = 2;      // v007: Minuten nach dem Viertelstundenende (0..14)
+int  slotMin = -1;     // v007: zuletzt geholter Takt-Zeitpunkt (Minuten ab Mitternacht), -1 = noch keiner
+char slotTag[12];      // v007: Datum dazu (global wegen TinyC-Falle lokales char[])
+int  busy = 0;
+int  nextTry = 0;      // tasm_uptime, ab dem wieder versucht werden darf
+int  backoff = 3600;
+int  nextHeute = 0;
+int  force = 0;
+int  zugangOk = 0;
+int  anmeldungOk = 0;  // v017: 1 = mit den aktuellen Zugangsdaten seit dem Start schon angemeldet
+int  tageHeute = 0;    // in der letzten Sitzung gespeicherte Tage
+
+// ── HTTP-Zustand ────────────────────────────────────────────────────────────
+int st = 0;            // HTTP-Status
+int clen = -1;         // Content-Length
+int connClose = 0;
+int verbunden = 0;
+int dStufe = 0;       // v015 Diagnose: 0 ok, 1 tlsConnect, 2 Senden, 3 keine Statuszeile, 4 Antwort unvollstaendig
+int dTlsRc = 0;       // v015: Rueckgabe des letzten tlsConnect
+int dNeu = 0;         // v015: 1 = Verbindung fuer diese Anfrage neu aufgebaut, 0 = weiterverwendet
+int dStand = 0;       // v015: tlsConnected() vor der Anfrage
+int dClose = 0;       // v015: vorige Antwort hatte Connection: close (oder war unvollstaendig)
+int dGel = 0;         // v015: gelesene Bytes des Rumpfs
+int dWart = 0;        // 1.1.7: Wartezeit in ms bis zum ersten Byte der Antwort
+int gotTkn = 0;
+int wantOpt = 0;
+int gotMid = 0;
+int wantRows = 0;
+int fLock = 0;
+int fParam = 0;
+int fUnerl = 0;
+int fKeine = 0;        // v025: Antwort enthaelt "Keine Zaehlerdaten vorhanden"
+int  wantFw = 0;       // v008: Antwort auf action=swversions auswerten
+char fwBoot[24];       // v008: smgw-bootstream Version
+char fwSvc[24];        // v008: smgw-services Version
+char fwVL[64];         // 1.1.5: letzte Version im Firmware-Verlauf "boot<TAB>svc" ("" = noch nicht gelesen)
+char fwTag[12];        // v008: Datum, an dem sie gelesen wurden (einmal je Tag)
+int  rohH = -1;        // v008: offene Datei fuer Rohseite, -1 = keine
+int  rohN = 0;         // v008: geschriebene Bytes (Grenze rohMax)
+int  rohMax = 150000;  // v026: SMGWTestTag setzt 400000
+char testTag[16];     // v023: SMGWTestTag
+char ersterTag[16];   // v024: erster Tag in /smgw_tage.txt, leer = noch kein Messwert
+char leerVon[16];     // v024: erster uebersprungene Tag dieser Sitzung
+int  nLeer = 0;       // v024: uebersprungene Tage dieser Sitzung
+int  testWunsch = 0;  // v023: 1 = Test in der TaskLoop ausfuehren
+int  lbWunsch = 0;    // 1.1.5: 1 = Logbuch in der TaskLoop lesen
+int  lbModus = 1;     // 1.1.5: 1 = herunterladen (ab letztem Stand), 2 = Rohabfrage (Zusatz), 3 = alles neu
+int  lbAktiv = 0;     // 1.1.5: 1 = Logbuch wird gerade geladen (Status "lbaktiv")
+int  lbN = 0;         // 1.1.5: Eintraege beim letzten Herunterladen
+int  lbRows = 0;      // 1.1.5: Tabellenzeilen der letzten Tagesantwort (Gateway liefert hoechstens 100)
+int  lbTab = 0;       // 1.1.5: 1 = Antwort enthielt die Logbuch-Tabelle (<table id="log")
+int  lbLeer = 0;      // 1.1.10: 1 = Antwort enthielt "Keine Daten vorhanden" (Tag ohne Logbuch-Eintraege)
+char lbZus[100];      // 1.1.5: Zusatz fuer die 2. Anfrage (leer = nur logform)
+char lbTmp[100];      // 1.1.5: Hilfsfeld beim Sammeln der Feldnamen
+int  lbTr = 0;        // 1.1.5: Anzahl "<tr" in der Logbuch-Antwort
+char lbBis[16];       // 1.1.5: letzter vollstaendig gespeicherter Tag (/smgw_logbuch_bis.txt)
+char lbZeitL[24];     // 1.1.5: Zeitpunkt des letzten Herunterladens
+char lbFehler[80];    // 1.1.5: Fehler beim letzten Herunterladen ("" = ok)
+char lbZeit[24];      // 1.1.5: Felder eines Logbuch-Eintrags
+char lbLev[16];
+char lbId[16];
+char lbSt[24];
+char lbTxt[480];      // 1.1.6: 240 -> 480
+char lbZ[620];        // 1.1.5: eine Ausgabezeile (1.1.6: 420 -> 620)
+char errAlt[120];     // v023: Fehlertext vor dem Test
+char errZAlt[24];
+int  backoffAlt = 0;  // v023
+char V9[64];
+// v009: FTP-Sicherung (alles global wegen TinyC-Falle lokales char[])
+char fH[96]; char fU[64]; char fP[64]; char fD[100];
+char fRem[200]; char fLok[40]; char fMon[8]; char fCur[8]; char fTmp[40];
+char fBuf[420]; char fBuf2[420];
+char ftpTag[12];      // Tag der letzten gelungenen Sicherung
+char ftpZeit[24];     // Zeitpunkt der letzten Sicherung (gelungen oder nicht)
+char ftpText[90];     // Ergebnis in Worten
+int  ftpRes = 0;      // 0 noch nie / kein Ziel, 1 ok, 2 Fehler
+int  ftpForce = 0;    // 1 = jetzt, 2 = alles neu
+int  ftpNext = 0;     // tasm_uptime, ab dem nach einem Fehler wieder versucht wird
+int  ftpUm = 120;     // v010: Uhrzeit der Tagessicherung in Minuten ab Mitternacht (Vorgabe 02:00)
+int  fLsz = -1;       // 1.1.11: Groesse von /smgw_logbuch.txt bei der letzten Sicherung (Zeile 4 von /smgw_ftp.pos)
+char ftpOkTag[12];    // 1.1.11: Tag der letzten GELUNGENEN Sicherung (Zeile 5 von /smgw_ftp.pos, bleibt ueber Neustarts)
+char ftpRef[12];      // 1.1.11: Bezugstag fuer das Alter (= ftpOkTag, sonst Tag des ersten Fehlers seit dem Start)
+char ftpWarnTag[12];  // 1.1.11: Tag der letzten Warnzeile (hoechstens eine am Tag)
+int  ftpOkJs = -1;    // 1.1.11: fuer MQTT: -1 unbekannt (Feld weg), 1 ok, 0 letzte Sicherung aelter als 2 Tage
+int  ftpChkNext = 0;  // 1.1.11: tasm_uptime der naechsten Alterspruefung
+char lbAutoTag[12];   // 1.1.11: Tag, an dem das automatische Logbuch zuletzt geprueft wurde
+char dTmp2[24];       // 1.1.11: zweites Hilfsfeld der Datumsrechnung
+char zIn[24];         // v010: Uhrzeit aus dem Befehl (eigener Puffer, X gehoert der TaskLoop)
+char cfgL[240];       // v010: Zeilen fuer /smgw_cfg.txt (eigener Puffer, L gehoert der TaskLoop); v011: 80 -> 240
+char cIn[100];        // v011: Eingabe der Konsolenbefehle SMGWHost/Port/Pfad (eigener Puffer)
+char cfgV[100];       // v011: Wert beim Einlesen von /smgw_cfg.txt
+char gwStd[] = "192.168.1.200";               // v011: Vorgabe (= GW_HOST); als Feld, #define-Strings kommen als Argument leer an
+char gwPfadStd[] = "/cgi-bin/hanservice.cgi";  // v011: Vorgabe (= GW_PATH)
+char gwHost[20];      // v011: aktuelle Gateway-Adresse
+char gwPfad[80];      // v011: aktueller Pfad
+int  gwPort = 443;    // v011: aktueller Port
+int  certSt = 0;      // v013: 0 = kein Zertifikat, 1 = geladen, 2 = Dateien da, aber nicht geladen
+char certFp[40];      // v020: md5 von /smgw_cert.secret beim letzten Laden (leer = keins)
+int  certKs = -1;     // v020: Groesse von /smgw_key.secret beim letzten Laden
+char certAnt[200];    // v013: Antwort von TinyCTlsCert (enthaelt nie Schluesselbytes)
+char tlsAnt[320];     // v021: Antwort von TinyCTlsGueltig
+char gCertVon[24];    // v021: Zertifikat des Gateways gueltig von (UTC)
+char gCertBis[24];    // v021: ... bis (UTC)
+char gCertSnr[24];    // v021: Seriennummer (dezimal)
+char gCertFuer4[8];   // v021: letzte 4 Stellen von "ausgestellt fuer" (nie die ganze Kennung)
+char gwIdAlt[16];     // v013: ID vor dem Neulesen
+char gwId[16];        // v012: Identifikationsnummer aus /smgw_zugang.secret Zeile 3 (leer = keine)
+int  zugNext = 0;     // v011: tasm_uptime der naechsten Pruefung der Zugangsdaten
+char zAltU[96];       // v011: Zugangsdaten vor dem Neulesen (Vergleich)
+char zAltP[96];
+int  fMsz = -1;       // Groesse von fMon beim letzten Senden
+int  fTsz = -1;       // Groesse der Tagesliste beim letzten Senden           // v008: Hilfsfeld (global wegen TinyC-Falle lokales char[])
+int nWerte = 0;
+
+// ── v027: zweiter Zaehler ───────────────────────────────────────────────────
+int  zn = 1;           // Zaehler der Arbeitsvariablen (1 oder 2)
+char pre[8];           // Anfang der Dateinamen: "smgw" (Zaehler 1) oder "smgw2" (Zaehler 2)
+char zTag[4];          // Log-Zusatz: "" oder "2"
+char fnZ[32];          // Dateiname (global wegen TinyC-Falle lokales char[])
+char lzTag[12];        // 1.1.8: letzter Tag einer Monatsdatei (letzterTagIn)
+char jsB[220];         // 1.1.9: MQTT-Block (global wegen TinyC-Falle lokales char[])
+char jsZeit[20];       // 1.1.9: Zeit der letzten Viertelstunde "JJJJ-MM-TT hh:mm"
+char jsT[24];          // 1.1.9: Hilfsfeld Zahl
+char pZeit[20];        // 1.1.9: Zeit aus parseZeile
+float jsBez = 0.0;     // 1.1.9: Zaehlerstand Bezug 1.8.0 [kWh]
+float jsEin = 0.0;     // 1.1.9: Zaehlerstand Einspeisung 2.8.0 [kWh]
+float jsWB = 0.0;      // 1.1.9: Leistung Bezug [W], Mittel der letzten Viertelstunde
+float jsWE = 0.0;      // 1.1.9: Leistung Einspeisung [W]
+int  jsOk = 0;         // 1.1.9: 1 = Bezug vorhanden
+int  jsEinOk = 0;      // 1.1.9: 1 = Einspeisung vorhanden
+int  jsWBOk = 0;       // 1.1.9: 1 = Leistung Bezug berechnet
+int  jsWEOk = 0;       // 1.1.9: 1 = Leistung Einspeisung berechnet
+float pV1 = 0.0;       // 1.1.9: parseZeile Feld 1
+float pV2 = 0.0;       // 1.1.9: parseZeile Feld 2
+int  pOk1 = 0;
+int  pOk2 = 0;
+int  kette = 0;        // 1 = Zaehler 1 fertig, Zaehler 2 folgt (Status "aktiv" bleibt 1)
+int  nMid = 0;         // Eintraege der Zaehlerauswahl bei der letzten Anmeldung
+int  force2 = 0;       // SMGWAbruf fuer Zaehler 2
+int  z2Da = 0;         // 1 = /smgw_zugang2.secret vollstaendig
+char z2Name[48];       // Bezeichnung (Zeile 3), Vorgabe "Zaehler 2"
+char z2NameAlt[48];    // v028: Bezeichnung vor dem Neulesen
+// gesicherte Saetze je Zaehler (Arbeitsvariablen <-> Satz, siehe sichern/laden)
+char s1lt[12]; char s1et[16]; char s1ok[24]; char s1er[120]; char s1ez[24]; char s1u[96]; char s1p[96]; char s1st[12];
+int  s1nt = 0; int s1bo = 3600; int s1zo = 0; int s1ao = 0; int s1sm = -1; int s1nm = 0;
+char s2lt[12]; char s2et[16]; char s2ok[24]; char s2er[120]; char s2ez[24]; char s2u[96]; char s2p[96]; char s2st[12];
+int  s2nt = 0; int s2bo = 3600; int s2zo = 0; int s2ao = 0; int s2sm = -1; int s2nm = 0;
+char cR[700];          // Antwort des Statusbefehls SMGW (global, wird laenger)
+
+// ── kleine Helfer ───────────────────────────────────────────────────────────
+
+void scopy(char dst[], char src[]) { sprintf(dst, "%s", src); }
+
+// v027: Arbeitsvariablen -> Satz z
+void sichern(int z) {
+    if (z == 1) {
+        scopy(s1lt, letzterTag); scopy(s1et, ersterTag); scopy(s1ok, okZeit); scopy(s1er, errText); scopy(s1ez, errZeit);
+        scopy(s1u, user); scopy(s1p, pass); scopy(s1st, slotTag);
+        s1nt = nextTry; s1bo = backoff; s1zo = zugangOk; s1ao = anmeldungOk; s1sm = slotMin; s1nm = nMid;
+    } else {
+        scopy(s2lt, letzterTag); scopy(s2et, ersterTag); scopy(s2ok, okZeit); scopy(s2er, errText); scopy(s2ez, errZeit);
+        scopy(s2u, user); scopy(s2p, pass); scopy(s2st, slotTag);
+        s2nt = nextTry; s2bo = backoff; s2zo = zugangOk; s2ao = anmeldungOk; s2sm = slotMin; s2nm = nMid;
+    }
+}
+// v027: Satz z -> Arbeitsvariablen (setzt zn, Dateinamen-Anfang und Log-Zusatz)
+void laden(int z) {
+    if (z == 1) {
+        scopy(letzterTag, s1lt); scopy(ersterTag, s1et); scopy(okZeit, s1ok); scopy(errText, s1er); scopy(errZeit, s1ez);
+        scopy(user, s1u); scopy(pass, s1p); scopy(slotTag, s1st);
+        nextTry = s1nt; backoff = s1bo; zugangOk = s1zo; anmeldungOk = s1ao; slotMin = s1sm; nMid = s1nm;
+        zn = 1; scopy(pre, "smgw"); zTag[0] = 0;
+    } else {
+        scopy(letzterTag, s2lt); scopy(ersterTag, s2et); scopy(okZeit, s2ok); scopy(errText, s2er); scopy(errZeit, s2ez);
+        scopy(user, s2u); scopy(pass, s2p); scopy(slotTag, s2st);
+        nextTry = s2nt; backoff = s2bo; zugangOk = s2zo; anmeldungOk = s2ao; slotMin = s2sm; nMid = s2nm;
+        zn = 2; scopy(pre, "smgw2"); scopy(zTag, "2");
+    }
+}
+
+// Status fuer Slot 1 (Web) als JSON-Datei; "naechster" = tasm_uptime, ab dem wieder versucht wird
+// v010: "H:MM" / "HH:MM" -> Minuten ab Mitternacht, -1 = ungueltig (zeichenweise, nicht auf atoi verlassen)
+int zeitWert(char s[]) {
+    int i = 0; int h = 0; int m = 0; int n = 0;
+    while (s[i] == ' ') { i = i + 1; }
+    while (s[i] >= '0' && s[i] <= '9' && n < 2) { h = h * 10 + (s[i] - '0'); i = i + 1; n = n + 1; }
+    if (n == 0 || s[i] != ':') { return -1; }
+    i = i + 1; n = 0;
+    while (s[i] >= '0' && s[i] <= '9' && n < 2) { m = m * 10 + (s[i] - '0'); i = i + 1; n = n + 1; }
+    if (n != 2 || h > 23 || m > 59) { return -1; }
+    return h * 60 + m;
+}
+
+void schreibeStatus() {
+    sichern(zn);                                 // v027: Zaehler 1 immer oben, Zaehler 2 als "z2"
+    int ak = busy;
+    if (kette == 1) { ak = 1; }
+    if (s1et[0] != 0) {                          // v024: "bis" erst ab dem ersten Messwert, "start" = erster Tag mit Werten
+        sprintf(SB, "{\"zugang\":%d,\"bis\":\"%s\",\"ok\":\"%s\",\"start\":\"%s\",", s1zo, s1lt, s1ok, s1et);
+    } else {
+        sprintf(SB, "{\"zugang\":%d,\"bis\":\"\",\"ok\":\"%s\",\"start\":\"\",\"such\":\"%s\",", s1zo, s1ok, s1lt);   // 1.1.2: Suchstand
+    }
+    sprintfAppend(SB, "\"fehler\":\"%s\",\"fehlerzeit\":\"%s\",", s1er, s1ez);
+    sprintfAppend(SB, "\"naechster\":%d,\"takt\":%d,\"versatz\":%d,\"aktiv\":%d,", s1nt, takt, versatz, ak);
+    char tsS[24]; char hS[12]; char gS[12]; int na = 1;   // 1.1.3: "nach":1 = es fehlen noch Tage bis gestern (Slot 2 wartet)
+    timeStamp(tsS); strSub(hS, tsS, 0, 10); tagPlus(gS, hS, -1);
+    if (s1lt[0] != 0 && s1et[0] != 0 && strcmp(s1lt, gS) >= 0) { na = 0; }
+    sprintfAppend(SB, "\"nach\":%d,", na);
+    sprintfAppend(SB, "\"mids\":%d,", s1nm);   // v027: Eintraege der Zaehlerauswahl
+    if (z2Da == 1) {                             // v027
+        sprintfAppend(SB, "\"z2\":{\"zugang\":%d,\"name\":\"%s\",", s2zo, z2Name);
+        if (s2et[0] != 0) { sprintfAppend(SB, "\"bis\":\"%s\",\"start\":\"%s\",", s2lt, s2et); }
+        else { sprintfAppend(SB, "\"bis\":\"\",\"start\":\"\",\"such\":\"%s\",", s2lt); }   // 1.1.2: Suchstand
+        sprintfAppend(SB, "\"ok\":\"%s\",\"fehler\":\"%s\",\"fehlerzeit\":\"%s\",", s2ok, s2er, s2ez);
+        sprintfAppend(SB, "\"naechster\":%d,\"mids\":%d},", s2nt, s2nm);
+    }
+    sprintfAppend(SB, "\"gwboot\":\"%s\",\"gwsvc\":\"%s\",\"gwfwtag\":\"%s\",", fwBoot, fwSvc, fwTag);   // v008
+    sprintfAppend(SB, "\"ftpum\":\"%02d:%02d\",", ftpUm / 60, ftpUm % 60);   // v010
+    sprintfAppend(SB, "\"host\":\"%s\",\"port\":%d,\"pfad\":\"%s\",", gwHost, gwPort, gwPfad);   // v011
+    if (gwId[0] != 0) { strcat(SB, "\"smgwid\":1,"); } else { strcat(SB, "\"smgwid\":0,"); }   // v012: nie den Wert
+    sprintfAppend(SB, "\"cert\":%d,", certSt);   // v013
+    sprintfAppend(SB, "\"lbbis\":\"%s\",\"lbzeit\":\"%s\",\"lbn\":%d,\"lbaktiv\":%d,\"lbfehler\":\"%s\",", lbBis, lbZeitL, lbN, lbAktiv, lbFehler);   // 1.1.5
+    sprintfAppend(SB, "\"certbis\":\"%s\",", gCertBis);   // v021
+    sprintfAppend(SB, "\"ftpok\":\"%s\",", ftpOkTag);   // 1.1.11
+    sprintfAppend(SB, "\"ftp\":%d,\"ftpzeit\":\"%s\",\"ftptext\":\"%s\"}\n", ftpRes, ftpZeit, ftpText);   // v009
+    int h = fileOpen("/smgw_status.txt", 1);
+    if (h < 0) { return; }
+    fileWrite(h, SB, strlen(SB));
+    fileClose(h);
+}
+
+void setErr(char t[]) {
+    scopy(errText, t);
+    timeStamp(errZeit);
+    sprintf(X, "SMG%s: Fehler: %s", zTag, errText);   // v027: Zaehler 2 als "SMG2"
+    addLog(X);
+    schreibeStatus();
+}
+
+// Wert key="..." aus line[] holen (WWW-Authenticate)
+int hval(char key[], char out[]) {
+    char pat[24];
+    sprintf(pat, "%s=\"", key);
+    out[0] = 0;
+    int p = strFind(line, pat);
+    if (p < 0) { return 0; }
+    strSub(X, line, p + strlen(pat), 200);
+    int q = strFind(X, "\"");
+    if (q >= 0) { X[q] = 0; }
+    scopy(out, X);
+    return 1;
+}
+
+// md5 von md_in -> md_hex (32 Hex-Zeichen)
+void md5hex() {
+    int n = strlen(md_in);
+    md5(md_in, n, md_bin);
+    bin2hex(md_bin, 16, md_hex);
+}
+
+// Datum JJJJ-MM-TT um d Tage verschieben: src -> dst
+// 1 wenn d wie "JJJJ-MM-TT" ab startTag (2024-01-01) aussieht (Schutz: nie ein unsinniges Datum ans Gateway)
+char dChk[16];         // Hilfsfelder der Datumsrechnung global (siehe v003)
+char dTmp[24];
+int datumOk(char d[]) {
+    scopy(dChk, d);
+    if (strlen(dChk) != 10) { return 0; }
+    if (dChk[4] != '-' || dChk[7] != '-') { return 0; }
+    if (dChk[0] != '2' || dChk[1] != '0') { return 0; }
+    if (strcmp(dChk, startTag) < 0) { return 0; }
+    return 1;
+}
+
+void tagPlus(char dst[], char src[], int d) {
+    sprintf(dTmp, "%sT00:00:00", src);
+    int s = timeToSecs(dTmp) + d * 86400;
+    secsToTime(dTmp, s);
+    strSub(dst, dTmp, 0, 10);
+}
+
+// 1.1.11: Tage von a bis b (beide "JJJJ-MM-TT"); -1 wenn a fehlt
+int tageZwischen(char a[], char b[]) {
+    if (strlen(a) != 10 || strlen(b) != 10) { return -1; }
+    sprintf(dTmp, "%sT12:00:00", a);
+    sprintf(dTmp2, "%sT12:00:00", b);
+    return (timeToSecs(dTmp2) - timeToSecs(dTmp)) / 86400;
+}
+
+void datumHeute() {
+    timeStamp(dTmp);
+    strSub(heute, dTmp, 0, 10);
+    tagPlus(gestern, heute, -1);
+}
+
+// ── Zugangsdaten + Einstellungen von der SD ────────────────────────────────
+
+int leseZugang() {
+    user[0] = 0; pass[0] = 0;
+    if (fileExists("/smgw_zugang.secret") == 0) { return 0; }
+    int h = fileOpen("/smgw_zugang.secret", 0);
+    if (h < 0) { return 0; }
+    int n = fileRead(h, B, 400);
+    fileClose(h);
+    if (n <= 0) { return 0; }
+    B[n] = 0;
+    strToken(X, B, '\n', 1); strTrim(X); scopy(user, X);
+    strToken(X, B, '\n', 2); strTrim(X); scopy(pass, X);
+    gwId[0] = 0;                                 // v012: Zeile 3 = Identifikationsnummer (nur wenn gueltig)
+    strToken(X, B, '\n', 3); strTrim(X);
+    if (strlen(X) == 14 && X[0] == 'E') { scopy(gwId, X); }
+    X[0] = 0;
+    B[0] = 0;
+    if (user[0] == 0 || pass[0] == 0) {
+        if (fileExists("/smgw_cert.secret") == 1 && fileExists("/smgw_key.secret") == 1) { return 1; }   // v013
+        return 0;
+    }
+    return 1;
+}
+
+// v011: Zeichen i / Laenge des gewaehlten Puffers (1 = cIn, 2 = cfgV)
+int zch(int w, int i) { if (w == 1) { return cIn[i]; } return cfgV[i]; }
+int zlen(int w) { if (w == 1) { return strlen(cIn); } return strlen(cfgV); }
+// 1 wenn der Puffer eine IPv4-Adresse a.b.c.d (je 0..255) enthaelt
+int ipOk(int w) {
+    int n = zlen(w);
+    if (n < 7 || n > 15) { return 0; }
+    int punkte = 0; int ziff = 0; int wert = 0;
+    for (int i = 0; i < n; i++) {
+        int c = zch(w, i);
+        if (c == '.') {
+            if (ziff == 0) { return 0; }
+            punkte++; ziff = 0; wert = 0;
+        } else {
+            if (c < '0' || c > '9') { return 0; }
+            ziff++; wert = wert * 10 + (c - '0');
+            if (ziff > 3 || wert > 255) { return 0; }
+        }
+    }
+    if (punkte != 3 || ziff == 0) { return 0; }
+    return 1;
+}
+// 1 wenn der Puffer ein zulaessiger Pfad ist: beginnt mit "/", hoechstens 79 Zeichen,
+// nur Buchstaben, Ziffern und / . _ - ? = & (keine Leerzeichen, Anfuehrungszeichen, Prozent)
+int pfadOk(int w) {
+    int n = zlen(w);
+    if (n < 1 || n > 79 || zch(w, 0) != '/') { return 0; }
+    for (int i = 0; i < n; i++) {
+        int c = zch(w, i);
+        int ok = 0;
+        if (c >= 'a' && c <= 'z') { ok = 1; }
+        if (c >= 'A' && c <= 'Z') { ok = 1; }
+        if (c >= '0' && c <= '9') { ok = 1; }
+        if (c == '/' || c == '.' || c == '_' || c == '-' || c == '?' || c == '=' || c == '&') { ok = 1; }
+        if (ok == 0) { return 0; }
+    }
+    return 1;
+}
+// Wert hinter "schluessel " bis Zeilenende aus X nach cfgV (p = Position hinter dem Schluessel)
+void cfgWert(int p) {
+    strSub(cfgV, X, p, 0);
+    int q = strFind(cfgV, "\n");
+    if (q >= 0) { cfgV[q] = 0; }
+    strTrim(cfgV);
+}
+
+void leseCfg() {
+    takt = 0;
+    scopy(gwHost, gwStd);                        // v011: Vorgaben, falls die Datei nichts enthaelt
+    scopy(gwPfad, gwPfadStd);
+    gwPort = 443;
+    if (fileExists("/smgw_cfg.txt") == 0) { return; }
+    int h = fileOpen("/smgw_cfg.txt", 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, X, 280);                 // v011: 100 -> 280 (host/port/pfad)
+    fileClose(h);
+    if (n <= 0) { return; }
+    X[n] = 0;
+    int p = strFind(X, "host ");                 // v011
+    if (p >= 0) { cfgWert(p + 5); if (ipOk(2) == 1) { scopy(gwHost, cfgV); } }
+    p = strFind(X, "pfad ");                     // v011
+    if (p >= 0) { cfgWert(p + 5); if (pfadOk(2) == 1) { scopy(gwPfad, cfgV); } }
+    p = strFind(X, "port ");                     // v011
+    if (p >= 0) { cfgWert(p + 5); int pt = atoi(cfgV); if (pt >= 1 && pt <= 65535) { gwPort = pt; } }
+    p = strFind(X, "takt ");
+    if (p >= 0) {
+        strSub(line, X, p + 5, 10);                // v019: nur die Zahl, nicht den Dateirest
+        strTrim(line);
+        takt = atoi(line);
+    }
+    p = strFind(X, "versatz ");                  // v007
+    if (p >= 0) {
+        strSub(line, X, p + 8, 10);                // v019
+        strTrim(line);
+        versatz = atoi(line);
+    }
+    if (takt != 0 && takt < 15) { takt = 15; }
+    if (versatz < 0) { versatz = 0; }
+    if (versatz > 14) { versatz = 14; }
+    p = strFind(X, "ftpzeit ");                  // v010
+    if (p >= 0) {
+        strSub(line, X, p + 8, 10);                // v019
+        int z = zeitWert(line);
+        if (z >= 0) { ftpUm = z; }
+    }
+}
+
+void schreibeCfg() {
+    int h = fileOpen("/smgw_cfg.txt", 1);
+    if (h < 0) { return; }
+    sprintf(cfgL, "takt %d\nversatz %d\nftpzeit %02d:%02d\n", takt, versatz, ftpUm / 60, ftpUm % 60);   // v007, v010
+    sprintfAppend(cfgL, "host %s\nport %d\npfad %s\n", gwHost, gwPort, gwPfad);   // v011
+    fileWrite(h, cfgL, strlen(cfgL));
+    fileClose(h);
+}
+
+// letzten gespeicherten Tag aus /smgw_tage.txt (letzte Zeile)
+// v024: ersten Tag aus /smgw_tage.txt (erste Zeile), leer = noch kein Messwert gespeichert
+void leseErsterTag() {
+    ersterTag[0] = 0;
+    sprintf(fnZ, "/%s_tage.txt", pre);           // v027
+    if (fileExists(fnZ) == 0) { return; }
+    int h = fileOpen(fnZ, 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, B, 40);
+    fileClose(h);
+    if (n < 10) { B[0] = 0; return; }
+    B[n] = 0;
+    if (B[4] == '-' && B[7] == '-') { strSub(ersterTag, B, 0, 10); }
+    B[0] = 0;
+}
+
+// v024: noch kein Messwert -> bis wohin schon gesucht wurde (/smgw_leer.txt), damit ein Neustart nicht von vorn beginnt
+void leseLeer() {
+    if (ersterTag[0] != 0 || letzterTag[0] != 0) { return; }
+    sprintf(fnZ, "/%s_leer.txt", pre);           // v027
+    if (fileExists(fnZ) == 0) { return; }
+    int h = fileOpen(fnZ, 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, B, 20);
+    fileClose(h);
+    if (n >= 10 && B[4] == '-' && B[7] == '-') { strSub(letzterTag, B, 0, 10); }
+    B[0] = 0;
+}
+
+void leseLetzterTag() {
+    leseErsterTag();                             // v024
+    letzterTag[0] = 0;
+    sprintf(fnZ, "/%s_tage.txt", pre);           // v027
+    if (fileExists(fnZ) == 0) { return; }
+    int h = fileOpen(fnZ, 0);
+    if (h < 0) { return; }
+    fileSeek(h, 0, 2);
+    int sz = fileTell(h);
+    int off = sz - 300;
+    if (off < 0) { off = 0; }
+    fileSeek(h, off, 0);
+    int n = fileRead(h, B, 300);
+    fileClose(h);
+    if (n <= 0) { B[0] = 0; return; }
+    B[n] = 0;
+    int k = 1;
+    int len = strToken(X, B, '\n', k);
+    while (len > 0) {
+        if (len >= 10 && X[4] == '-' && X[7] == '-') { strSub(letzterTag, X, 0, 10); }
+        k = k + 1;
+        len = strToken(X, B, '\n', k);
+    }
+    B[0] = 0;
+}
+
+// ── TLS-Verbindung + HTTP ───────────────────────────────────────────────────
+
+int verbinde() {
+    dStufe = 0; dNeu = 0; dGel = 0; dClose = connClose; dStand = 0;   // v015
+    if (verbunden == 1) { dStand = tlsConnected(); }
+    if (verbunden == 1 && connClose == 0 && dStand == 1) { return 1; }
+    if (verbunden == 1) { tlsStop(); verbunden = 0; }
+    connClose = 0;
+    dNeu = 1;
+    dTlsRc = tlsConnect(gwHost, gwPort);   // v011
+    if (dTlsRc != 0) { dStufe = 1; return 0; }
+    verbunden = 1;
+    return 1;
+}
+
+// v015: Diagnosezeile nach einer gescheiterten Anfrage (nie Zugangsdaten, nur Zahlen)
+void logDiag(char wo[]) {
+    sprintf(X, "SMG: Diagnose %s: Stufe %d, tlsConnect %d, neu %d, stand %d, ", wo, dStufe, dTlsRc, dNeu, dStand);
+    sprintfAppend(X, "vorher close %d, Status %d, Laenge %d, gelesen %d", dClose, st, clen, dGel);
+    addLog(X);
+    sprintf(X, "SMG: Diagnose %s: Wartezeit auf die Antwort %d ms", wo, dWart);   // 1.1.7: eigene Zeile (Logzeilen max. 127 Zeichen)
+    addLog(X);
+}
+
+void trenne() {
+    if (verbunden == 1) { tlsStop(); }
+    verbunden = 0;
+}
+
+// Statuszeile + Kopfzeilen lesen
+int leseKopf() {
+    st = 0; clen = -1;
+    int n = tlsReadLine(line);
+    if (n <= 0) { return 0; }
+    strSub(X, line, 9, 3);
+    st = atoi(X);
+    n = 1;
+    while (n > 0) {
+        n = tlsReadLine(line);
+        if (n > 0) {
+            if (strFind(line, "Content-Length:") == 0) {
+                strSub(X, line, 15, 0); strTrim(X); clen = atoi(X);
+            }
+            if (strFind(line, "Set-Cookie: session=") == 0) {
+                strSub(X, line, 20, 0);
+                int q = strFind(X, ";");
+                if (q > 0) { X[q] = 0; }
+                scopy(cookie, X);
+            }
+            if (strFind(line, "WWW-Authenticate:") == 0) {
+                hval("realm", realm);
+                hval("nonce", nonce);
+                hval("opaque", opaque);
+            }
+            if (strFind(line, "Connection: close") == 0) { connClose = 1; }
+        }
+    }
+    return st;
+}
+
+// Wert in die Tagesfelder eintragen
+void merkeWert(int welcher) {
+    if (qCur < 0 || qCur > 96) { return; }
+    int b = qCur * 16;
+    int i = 0;
+    while (i < 15 && vCur[i] != 0) {
+        if (welcher == 1) { vb18[b + i] = vCur[i]; } else { vb28[b + i] = vCur[i]; }
+        i = i + 1;
+    }
+    if (welcher == 1) { vb18[b + i] = 0; hv18[qCur] = 1; } else { vb28[b + i] = 0; hv28[qCur] = 1; }
+    nWerte = nWerte + 1;
+}
+
+// Zeitstempel tsCur ("JJJJ-MM-TT hh:mm:ss") -> qCur
+void setzeQ() {
+    char d[12];
+    char z[4];
+    strSub(d, tsCur, 0, 10);
+    strSub(z, tsCur, 11, 2); int hh = atoi(z);
+    strSub(z, tsCur, 14, 2); int mm = atoi(z);
+    qCur = -1;
+    if (strcmp(d, tagA) == 0) { qCur = hh * 4 + mm / 15; }
+    if (strcmp(d, tagB) == 0 && hh == 0 && mm < 15) { qCur = 96; }
+}
+
+// Lesefenster B[] auswerten: Token, Zaehler-Kennung, Messwerte, Fehlerseiten
+void werteAus() {
+    int weiter = 1;
+    while (weiter == 1) {
+        int best = -1; int typ = 0; int p = -1;
+        if (gotTkn == 0) {
+            p = strFind(B, "name='tkn' value='");
+            if (p >= 0) { best = p; typ = 1; }
+        }
+        if (wantOpt == 1) {                      // v027: alle Eintraege zaehlen, gelesen wird der erste
+            p = strFind(B, "<option value='");
+            if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 2; }
+        }
+        if (wantRows == 1) {
+            p = strFind(B, K_TS);
+            if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 3; }
+            p = strFind(B, "col_wert'>");
+            if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 4; }
+            p = strFind(B, "col_obis'>");
+            if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 5; }
+        }
+        if (wantFw == 1) {                       // v008: Zeile der Firmware-Tabelle
+            p = strFind(B, "<tr><td>smgw-");
+            if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 9; }
+        }
+        p = strFind(B, "gesperrt");
+        if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 6; }
+        p = strFind(B, "Parameterfehler");
+        if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 7; }
+        p = strFind(B, "Unerlaubter Zugriff");
+        if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 8; }
+        p = strFind(B, "Keine Z&auml;hlerdaten");          // v025 (so im Gateway-HTML)
+        if (p >= 0 && (best < 0 || p < best)) { best = p; typ = 10; }
+
+        if (best < 0) {
+            int lb = strlen(B);
+            if (lb > 260) { strSub(B2, B, lb - 260, 0); strcpy(B, B2); }
+            weiter = 0;
+        } else {
+            int kl = 0; int cut = 0;
+            if (typ == 1) { kl = 18; }
+            if (typ == 2) { kl = 15; }
+            if (typ == 3) { kl = 39; }
+            if (typ == 4) { kl = 10; }
+            if (typ == 5) { kl = 10; }
+            if (typ == 6) { kl = 8; }
+            if (typ == 7) { kl = 15; }
+            if (typ == 8) { kl = 19; }
+            if (typ == 9) { kl = 8; }
+            if (typ == 10) { kl = 22; }
+            cut = best + kl;
+            if (typ == 1 || typ == 2 || typ == 4 || typ == 5) {
+                strSub(X, B, best + kl, 220);
+                int q = -1;
+                if (typ == 1 || typ == 2) { q = strFind(X, "'"); } else { q = strFind(X, "<"); }
+                if (q < 0) {
+                    weiter = 0;          // Ende des Werts noch nicht da -> naechsten Block abwarten
+                } else {
+                    X[q] = 0;
+                    cut = best + kl + q;
+                    if (typ == 1) { scopy(tkn, X); gotTkn = 1; }
+                    if (typ == 2) { if (gotMid == 0) { scopy(mid, X); gotMid = 1; } nMid = nMid + 1; }   // v027
+                    if (typ == 4) { strTrim(X); scopy(vCur, X); }
+                    if (typ == 5) {
+                        if (strcmp(X, "1-0:1.8.0") == 0) { merkeWert(1); }
+                        if (strcmp(X, "1-0:2.8.0") == 0) { merkeWert(2); }
+                        vCur[0] = 0;
+                    }
+                }
+            }
+            if (typ == 3) {
+                if (best >= 19) { strSub(tsCur, B, best - 19, 19); setzeQ(); } else { qCur = -1; }
+            }
+            if (typ == 9) {                          // v008: "<tr><td>NAME</td><td>VERSION</td>..."
+                strSub(X, B, best + 8, 220);
+                int q9 = strFind(X, "</td><td>");
+                if (q9 < 0) { weiter = 0; }
+                else {
+                    strSub(V9, X, q9 + 9, 40);
+                    int q10 = strFind(V9, "<");
+                    if (q10 < 0) { weiter = 0; }
+                    else {
+                        V9[q10] = 0;
+                        X[q9] = 0;
+                        if (strcmp(X, "smgw-bootstream") == 0) { scopy(fwBoot, V9); }
+                        if (strcmp(X, "smgw-services") == 0) { scopy(fwSvc, V9); }
+                        cut = best + 8 + q9 + 9 + q10;
+                    }
+                }
+            }
+            if (typ == 6) { fLock = 1; }
+            if (typ == 7) { fParam = 1; }
+            if (typ == 8) { fUnerl = 1; }
+            if (typ == 10) { fKeine = 1; }
+            if (weiter == 1) { strSub(B2, B, cut, 0); strcpy(B, B2); }
+        }
+    }
+}
+
+// Rumpf lesen (Content-Length) und laufend auswerten
+int leseRumpf() {
+    B[0] = 0;
+    int rest = clen;
+    if (rest < 0) { rest = 400000; }
+    while (rest > 0) {
+        int want = 1000;
+        if (rest < want) { want = rest; }
+        int n = tlsRead(T, want);
+        if (n <= 0) { break; }
+        dGel = dGel + n;              // v015
+        rest = rest - n;
+        if (rohH >= 0 && rohN < rohMax) { fileWrite(rohH, T, n); rohN = rohN + n; }   // v008
+        strcat(B, T);
+        werteAus();
+    }
+    if (clen < 0) { connClose = 1; return 1; }
+    if (rest == 0) { return 1; }
+    connClose = 1;                // Rest fehlt -> Verbindung nicht weiterverwenden
+    return 0;
+}
+
+void flagsAus() {
+    gotTkn = 0; wantOpt = 0; wantRows = 0; wantFw = 0;
+    fLock = 0; fParam = 0; fUnerl = 0; fKeine = 0;
+}
+
+// GET (ohne oder mit Digest)
+int sendeGet(int mitAuth) {
+    if (verbinde() == 0) { return 0; }
+    sprintf(req, "GET %s HTTP/1.1\r\nHost: %s", gwPfad, gwHost);   // v011
+    if (gwPort != 443) { sprintfAppend(req, ":%d", gwPort); }
+    strcat(req, "\r\n");
+    if (mitAuth == 1) {
+        sprintf(md_in, "%s:%s:%s", user, realm, pass);
+        md5hex(); scopy(ha1, md_hex);
+        sprintf(md_in, "GET:%s", gwPfad);
+        md5hex(); scopy(ha2, md_hex);
+        sprintf(cnon, "%d%d", random(100000, 999999), millis());
+        sprintf(md_in, "%s:%s:00000001:", ha1, nonce);
+        sprintfAppend(md_in, "%s:auth:%s", cnon, ha2);
+        md5hex(); scopy(rsp, md_hex);
+        sprintfAppend(req, "Authorization: Digest username=\"%s\", realm=\"%s\", ", user, realm);
+        sprintfAppend(req, "nonce=\"%s\", uri=\"%s\", algorithm=MD5, ", nonce, gwPfad);
+        sprintfAppend(req, "response=\"%s\", opaque=\"%s\", ", rsp, opaque);
+        sprintfAppend(req, "qop=auth, nc=00000001, cnonce=\"%s\"\r\n", cnon);
+        md_in[0] = 0; ha1[0] = 0;
+    }
+    strcat(req, "Connection: keep-alive\r\n\r\n");
+    if (tlsWrite(req) <= 0) { req[0] = 0; dStufe = 2; return 0; }
+    req[0] = 0;                   // Anfrage mit Digest nicht im Speicher stehen lassen
+    if (warteAntwort() == 0) { dStufe = 3; return 0; }   // 1.1.7
+    if (leseKopf() == 0) { dStufe = 3; return 0; }
+    if (leseRumpf() == 0) { dStufe = 4; return 0; }   // v015
+    return 1;
+}
+
+// 1.1.7: bis 15 s auf das erste Byte der Antwort warten. Die Firmware gibt in tlsReadLine nach 3 s ohne Byte auf
+// (TC_TLS_IDLE_MS); manche Gateways brauchen laenger. Laeuft nur aus TaskLoop (delay erlaubt).
+int warteAntwort() {
+    int t0 = millis(); dWart = 0;
+    while (tlsAvailable() <= 0) {
+        if (tlsConnected() == 0) { dWart = millis() - t0; return 0; }
+        if (millis() - t0 > 15000) { dWart = millis() - t0; return 0; }
+        delay(20);
+    }
+    dWart = millis() - t0;
+    if (dWart > 2000) { sprintf(X, "SMG: Antwort nach %d ms", dWart); addLog(X); }
+    return 1;
+}
+
+// POST post[] mit Cookie
+int sendePost() {
+    if (verbinde() == 0) { return 0; }
+    sprintf(req, "POST %s HTTP/1.1\r\nHost: %s", gwPfad, gwHost);   // v011
+    if (gwPort != 443) { sprintfAppend(req, ":%d", gwPort); }
+    strcat(req, "\r\n");
+    sprintfAppend(req, "Cookie: session=%s\r\n", cookie);
+    sprintfAppend(req, "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", strlen(post));
+    strcat(req, "Connection: keep-alive\r\n\r\n");
+    if (tlsWrite(req) <= 0) { dStufe = 2; return 0; }
+    if (tlsWrite(post) <= 0) { dStufe = 2; return 0; }
+    if (warteAntwort() == 0) { dStufe = 3; return 0; }   // 1.1.7
+    if (leseKopf() == 0) { dStufe = 3; return 0; }
+    if (leseRumpf() == 0) { dStufe = 4; return 0; }   // v015
+    return 1;
+}
+
+// ── Sitzungsschritte ────────────────────────────────────────────────────────
+
+int anmelden() {
+    cookie[0] = 0; tkn[0] = 0; nonce[0] = 0;
+    flagsAus();
+    if (sendeGet(0) == 0) { logDiag("1. Anfrage"); setErr("keine Verbindung zum Gateway (1. Anfrage)"); return 0; }
+    if (fLock == 1) { setErr("Gateway meldet Sperre (zu viele Fehlversuche)"); return 0; }
+    if (st == 200 && cookie[0] != 0 && gotTkn == 1) {   // v013: ohne Passwortabfrage angemeldet (Client-Zertifikat)
+        addLog("SMG: angemeldet ohne Passwortabfrage (Zertifikat %d)", certSt);
+        return 1;
+    }
+    if (st != 401 || nonce[0] == 0) { sprintf(X, "Anmeldung: unerwartete Antwort %d ohne Nonce", st); setErr(X); return 0; }
+    flagsAus();
+    if (sendeGet(1) == 0) { logDiag("Anmeldung"); setErr("keine Verbindung zum Gateway (Anmeldung)"); return 0; }
+    if (fLock == 1) { setErr("Gateway meldet Sperre (zu viele Fehlversuche)"); return 0; }
+    if (st == 401) { setErr("Anmeldung abgelehnt - Zugangsdaten pruefen"); backoff = 43200; return 0; }
+    if (st != 200 || cookie[0] == 0 || gotTkn == 0) { sprintf(X, "Anmeldung: Antwort %d, Cookie/Token fehlt", st); setErr(X); return 0; }
+    return 1;
+}
+
+int holeZaehler() {
+    flagsAus();
+    wantOpt = 1; gotMid = 0; mid[0] = 0; nMid = 0;
+    sprintf(post, "tkn=%s&action=meterform", tkn);
+    if (sendePost() == 0) { logDiag("Zaehlerseite"); setErr("Zaehlerseite: keine Antwort"); return 0; }
+    if (fLock == 1 || fUnerl == 1) { setErr("Zaehlerseite: Zugriff verweigert"); return 0; }
+    if (gotMid == 0 || gotTkn == 0) { setErr("Zaehlerseite: Zaehler-Kennung fehlt"); return 0; }
+    if (nMid > 1) {                              // v027: nur melden (nie die Kennungen)
+        sprintf(X, "SMG%s: Zaehlerseite bietet %d Zaehler an - gelesen wird der erste", zTag, nMid);
+        addLog(X);
+    }
+    return 1;
+}
+
+void leereTag() {
+    for (int i = 0; i < 97; i++) { hv18[i] = 0; hv28[i] = 0; }
+    vb18[0] = 0; vb28[0] = 0;
+    qCur = -1; vCur[0] = 0; nWerte = 0;
+}
+
+// einen Tag abfragen -> Tagesfelder
+int holeTag(char tag[]) {
+    scopy(tagA, tag);
+    tagPlus(tagB, tagA, 1);
+    leereTag();
+    flagsAus();
+    wantRows = 1;
+    sprintf(post, "tkn=%s&action=showMeterValues&mid=%s", tkn, mid);
+    sprintfAppend(post, "&from=%s&to=%s", tagA, tagA);
+    if (sendePost() == 0) { logDiag("Tag"); sprintf(X, "Tag %s: keine/abgebrochene Antwort", tagA); setErr(X); return 0; }
+    if (fLock == 1 || fUnerl == 1) { sprintf(X, "Tag %s: Zugriff verweigert", tagA); setErr(X); return 0; }
+    if (fParam == 1) { sprintf(X, "Tag %s: Parameterfehler", tagA); setErr(X); return 0; }
+    if (gotTkn == 0) { sprintf(X, "Tag %s: kein neuer Token", tagA); setErr(X); return 0; }
+    return 1;
+}
+
+// v008: Firmware-Versionen des Gateways (nur lesen). Rueckgabe 1 = gelesen.
+// v021: ein Feld aus tlsAnt ab Position p bis zum naechsten Anfuehrungszeichen (zeichenweise aus dem GLOBALEN Puffer)
+void certFeld(int p, char dst[], int max) {
+    int i = 0;
+    while (tlsAnt[p] != '"' && tlsAnt[p] != 0 && i < max - 1) { dst[i] = tlsAnt[p]; i = i + 1; p = p + 1; }
+    dst[i] = 0;
+}
+
+// v021: Gueltigkeit des Gateway-Zertifikats aus dem letzten Verbindungsaufbau (Firmware-Befehl TinyCTlsGueltig)
+void holeCert() {
+    tlsAnt[0] = 0;
+    tasmCmd("TinyCTlsGueltig", tlsAnt);
+    int p = strFind(tlsAnt, "\"bis\":\"");
+    if (p < 0) { addLog("SMG: Gateway-Zertifikat nicht lesbar (Firmware ohne TinyCTlsGueltig)"); return; }
+    certFeld(p + 7, gCertBis, 24);
+    if (gCertBis[0] == 0) { addLog("SMG: Gateway-Zertifikat: keine Gueltigkeit gefunden"); return; }
+    p = strFind(tlsAnt, "\"von\":\"");
+    if (p >= 0) { certFeld(p + 7, gCertVon, 24); }
+    p = strFind(tlsAnt, "\"seriennr\":\"");
+    if (p >= 0) { certFeld(p + 12, gCertSnr, 24); }
+    gCertFuer4[0] = 0;
+    p = strFind(tlsAnt, "\"fuer\":\"");
+    if (p >= 0) {
+        certFeld(p + 8, V9, 64);
+        int n = strlen(V9); int a = n - 4; if (a < 0) { a = 0; }
+        strSub(gCertFuer4, V9, a, 4);
+        V9[0] = 0;
+    }
+    timeStamp(dTmp);
+    sprintf(X, "{\"certvon\":\"%s\",\"certbis\":\"%s\",\"zeit\":\"UTC\",\"fuer4\":\"%s\",\"seriennr\":\"%s\",\"gelesen\":\"%s\"}\n", gCertVon, gCertBis, gCertFuer4, gCertSnr, dTmp);
+    int h = fileOpen("/smgw_gateway.json", 1);
+    if (h >= 0) { fileWrite(h, X, strlen(X)); fileClose(h); }
+    addLog("SMG: Gateway-Zertifikat gueltig bis %s UTC", gCertBis);
+}
+
+// 1.1.5 (21.11.): Firmware-Verlauf /smgw_fw_verlauf.txt, je Zeile "JJJJ-MM-TT<TAB>bootstream<TAB>services".
+// Neue Zeile nur, wenn sich die Version gegenueber der letzten Zeile geaendert hat (oder die Datei leer ist). Das Logbuch
+// nennt bei einem Update keine Version - die Seite ordnet den Updates damit "vorher -> danach" zu. Startwerte von Hand moeglich.
+void fwVerlauf() {
+    sprintf(lbTmp, "%s\t%s", fwBoot, fwSvc);
+    if (fwVL[0] == 0 && fileExists("/smgw_fw_verlauf.txt") == 1) {     // letzte Zeile einmal lesen
+        int h = fileOpen("/smgw_fw_verlauf.txt", 0);
+        if (h >= 0) {
+            int n = fileRead(h, B2, 3000);
+            fileClose(h);
+            if (n > 11) {
+                B2[n] = 0;
+                int e = n - 1;
+                while (e > 0 && (B2[e] == 10 || B2[e] == 13 || B2[e] == 32)) { B2[e] = 0; e = e - 1; }
+                int a = e;
+                while (a > 0 && B2[a - 1] != 10) { a = a - 1; }
+                strSub(X, B2, a + 11, 60);           // hinter "JJJJ-MM-TT<TAB>"
+                scopy(fwVL, X);
+            }
+            B2[0] = 0;
+        }
+    }
+    if (strcmp(fwVL, lbTmp) == 0) { return; }
+    int hw = fileOpen("/smgw_fw_verlauf.txt", 2);
+    if (hw < 0) { return; }
+    sprintf(lbZ, "%s\t%s\n", heute, lbTmp);
+    fileWrite(hw, lbZ, strlen(lbZ));
+    fileClose(hw);
+    scopy(fwVL, lbTmp);
+    lbZ[0] = 0;
+    sprintf(X, "SMG: Gateway-Firmware %s / %s in den Verlauf eingetragen", fwBoot, fwSvc);
+    addLog(X);
+}
+
+int holeFw() {
+    flagsAus();
+    wantFw = 1;
+    sprintf(post, "tkn=%s&action=swversions", tkn);
+    rohH = fileOpen("/smgw_gw_fw.html", 1); rohN = 0;
+    int r = sendePost();
+    if (rohH >= 0) { fileClose(rohH); }
+    rohH = -1;
+    wantFw = 0;
+    if (r == 1 && gotTkn == 1 && fLock == 0 && fUnerl == 0) {       // Auswertungsprofile (TAF), nur lesen
+        flagsAus();
+        sprintf(post, "tkn=%s&action=tariffform", tkn);
+        rohH = fileOpen("/smgw_gw_taf.html", 1); rohN = 0;
+        int r2 = sendePost();
+        if (rohH >= 0) { fileClose(rohH); }
+        rohH = -1;
+        if (r2 == 0 || gotTkn == 0) { addLog("SMG: Auswertungsprofile des Gateways nicht gelesen"); }
+        else { sprintf(X, "SMG: Auswertungsprofile des Gateways gelesen (%d Byte)", rohN); addLog(X); }
+    }
+    if (r == 0 || fLock == 1 || fUnerl == 1 || gotTkn == 0) { addLog("SMG: Firmware-Versionen des Gateways nicht gelesen"); return 0; }
+    if (fwBoot[0] == 0 && fwSvc[0] == 0) { addLog("SMG: Firmware-Tabelle des Gateways leer"); return 0; }
+    scopy(fwTag, heute);
+    sprintf(X, "SMG: Gateway-Firmware bootstream %s, services %s", fwBoot, fwSvc);
+    addLog(X);
+    fwVerlauf();                                 // 1.1.5
+    return 1;
+}
+
+void abmelden() {
+    if (cookie[0] == 0 || tkn[0] == 0) { return; }
+    flagsAus();
+    sprintf(post, "tkn=%s&action=logout", tkn);
+    sendePost();
+    cookie[0] = 0;
+}
+
+// Wert aus Tagesfeld q -> X
+void wertQ(int welcher, int q) {             // zeichenweise: strSub endet am ersten Nullbyte des Sammelfelds
+    X[0] = 0;
+    int b = q * 16;
+    int i = 0;
+    if (welcher == 1 && hv18[q] == 1) { while (i < 15 && vb18[b + i] != 0) { X[i] = vb18[b + i]; i++; } }
+    if (welcher == 2 && hv28[q] == 1) { while (i < 15 && vb28[b + i] != 0) { X[i] = vb28[b + i]; i++; } }
+    X[i] = 0;
+}
+
+// Viertelstunden eines Tages in Datei h schreiben, Anzahl zurueck
+int schreibeZeilen(int h) {
+    int n = 0;
+    for (int q = 0; q < 96; q++) {
+        if (hv18[q] == 1 || hv28[q] == 1) {
+            sprintf(L, "%s %02d:%02d\t", tagA, q / 4, (q % 4) * 15);
+            wertQ(1, q); strcat(L, X); strcat(L, "\t");
+            wertQ(2, q); strcat(L, X); strcat(L, "\n");
+            fileWrite(h, L, strlen(L));
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// 1.1.8: letzter Tag in der Monatsdatei fnZ (Datum der letzten Zeile) -> lzTag; leer = Datei fehlt oder leer.
+// Liest die letzten 150 Byte nach X (X wird danach von wertQ ohnehin neu gefuellt).
+void letzterTagIn() {
+    lzTag[0] = 0;
+    if (fileExists(fnZ) == 0) { return; }
+    int h = fileOpen(fnZ, 0);
+    if (h < 0) { return; }
+    fileSeek(h, 0, 2);
+    int sz = fileTell(h);
+    int off = sz - 150;
+    if (off < 0) { off = 0; }
+    fileSeek(h, off, 0);
+    int n = fileRead(h, X, 150);
+    fileClose(h);
+    if (n <= 0) { X[0] = 0; return; }
+    X[n] = 0;
+    int i = 0;
+    while (i + 10 <= n) {                        // jede ganze Zeile, die mit JJJJ-MM-TT beginnt; die letzte gewinnt
+        int anf = 0;
+        if (i == 0 && off == 0) { anf = 1; }
+        if (i > 0) { if (X[i - 1] == '\n') { anf = 1; } }
+        if (anf == 1 && X[i + 4] == '-' && X[i + 7] == '-') { strSub(lzTag, X, i, 10); }
+        i = i + 1;
+    }
+    X[0] = 0;
+}
+
+// 1.1.8: Viertelstunden mit mindestens einem Wert (wie schreibeZeilen, ohne zu schreiben)
+int zaehleZeilen() {
+    int n = 0;
+    for (int q = 0; q < 96; q++) { if (hv18[q] == 1 || hv28[q] == 1) { n = n + 1; } }
+    return n;
+}
+
+// 1.1.8: Tageszeile nach /<pre>_tage.txt (vorher Teil von speichereTag), n = Viertelstunden des Tages, Rueckgabe n.
+// Anfang = erste Viertelstunde mit Werten (normal 00:00), Ende = letzte (normal 23:45). Bevorzugt Viertelstunden mit
+// BEIDEN Werten (wie bis 1.1.7); liefert das Gateway nur einen (z. B. keine Einspeisung), dann die mit einem Wert -
+// das fehlende Feld bleibt leer.
+int tageszeile(int n) {
+    int qa = -1; int qe = -1;
+    for (int q = 0; q < 97; q++) {
+        if (hv18[q] == 1 && hv28[q] == 1) {
+            if (qa < 0) { qa = q; }
+            qe = q;
+        }
+    }
+    if (qa < 0) {
+        for (int q2 = 0; q2 < 97; q2++) {
+            if (hv18[q2] == 1 || hv28[q2] == 1) {
+                if (qa < 0) { qa = q2; }
+                qe = q2;
+            }
+        }
+    }
+    if (qa < 0) { return n; }        // Tag ohne Werte: nichts in die Tagesliste
+    sprintf(L, "%s\t", tagA);
+    wertQ(1, qa); strcat(L, X); strcat(L, "\t");
+    wertQ(1, qe); strcat(L, X); strcat(L, "\t");
+    wertQ(2, qa); strcat(L, X); strcat(L, "\t");
+    wertQ(2, qe); strcat(L, X);
+    sprintfAppend(L, "\t%d\n", n);
+    sprintf(fnZ, "/%s_tage.txt", pre);           // v027
+    int h = fileOpen(fnZ, 2);
+    int wv = 0;
+    while (h < 0 && wv < 3) { wv = wv + 1; delay(500); h = fileOpen(fnZ, 2); }
+    // Monatsdatei ist schon geschrieben -> Tag bleibt abgehakt (kein doppelter Eintrag beim Wiederholen)
+    if (h < 0) { setErr("SD: Tagesliste nicht beschreibbar"); return n; }
+    fileWrite(h, L, strlen(L));
+    fileClose(h);
+    return n;
+}
+
+// ganzen Tag speichern: Monatsdatei + Tageszeile
+int speichereTag() {
+    char ym[8];
+    char fn[24];
+    strSub(ym, tagA, 0, 7);
+    sprintf(fn, "/%s_%s.txt", pre, ym);         // v027
+    // 1.1.8: Tag steht schon in der Monatsdatei (z. B. Neuabruf, weil die Tagesliste fehlte) -> nicht doppelt anhaengen
+    scopy(fnZ, fn);
+    letzterTagIn();
+    if (lzTag[0] != 0 && strcmp(lzTag, tagA) >= 0) {
+        sprintf(X, "SMG: %s steht schon in %s (bis %s) - nur Tageszeile", tagA, fn, lzTag);
+        addLog(X);
+        return tageszeile(zaehleZeilen());
+    }
+    int h = fileOpen(fn, 2);
+    int wv = 0;                                  // 1.1.2: SD kurz belegt -> bis zu 3x nachfassen
+    while (h < 0 && wv < 3) { wv = wv + 1; delay(500); h = fileOpen(fn, 2); }
+    if (wv > 0) { addLog("SMG: Monatsdatei %s erst nach %d Wiederholung(en) offen (%d)", fn, wv, h); }
+    // 1.1.2: -1 statt 0 - der Tag gilt dann NICHT als gespeichert, die naechste Sitzung holt ihn erneut
+    // (vorher wurde er trotzdem abgehakt und waere verloren gewesen; 16.11. "Monatsdatei nicht beschreibbar")
+    if (h < 0) { setErr("SD: Monatsdatei nicht beschreibbar"); return -1; }
+    int n = schreibeZeilen(h);
+    fileClose(h);
+    return tageszeile(n);
+}
+
+void speichereHeute() {
+    sprintf(fnZ, "/%s_heute.txt", pre);          // v027
+    int h = fileOpen(fnZ, 1);
+    if (h < 0) { return; }
+    schreibeZeilen(h);
+    fileClose(h);
+    if (zn == 1) { merkeJson(); }                // 1.1.9
+}
+
+// 1.1.9: letzte Viertelstunde von heute (Zaehler 1) fuer JsonCall merken. Leistung = Differenz zur Viertelstunde davor x 4.
+void merkeJson() {
+    int qe = -1;
+    for (int q = 0; q < 96; q++) { if (hv18[q] == 1 || hv28[q] == 1) { qe = q; } }
+    if (qe < 0) { return; }
+    sprintf(jsZeit, "%s %02d:%02d", tagA, qe / 4, (qe % 4) * 15);
+    jsOk = 0; jsEinOk = 0; jsWBOk = 0; jsWEOk = 0;
+    if (hv18[qe] == 1) { wertQ(1, qe); jsBez = strToFloat(X); jsOk = 1; }
+    if (hv28[qe] == 1) { wertQ(2, qe); jsEin = strToFloat(X); jsEinOk = 1; }
+    if (qe > 0) {
+        if (jsOk == 1 && hv18[qe - 1] == 1) { wertQ(1, qe - 1); jsWB = (jsBez - strToFloat(X)) * 4000.0; jsWBOk = 1; }
+        if (jsEinOk == 1 && hv28[qe - 1] == 1) { wertQ(2, qe - 1); jsWE = (jsEin - strToFloat(X)) * 4000.0; jsWEOk = 1; }
+    }
+    X[0] = 0;
+}
+
+// 1.1.9: Zeile X[a..e) "JJJJ-MM-TT hh:mm<TAB>bezug<TAB>einsp" -> pZeit, pV1/pOk1, pV2/pOk2
+void parseZeile(int a, int e) {
+    pOk1 = 0; pOk2 = 0; pZeit[0] = 0;
+    int t1 = -1; int t2 = -1;
+    for (int i = a; i < e; i++) {
+        if (X[i] == '\t') { if (t1 < 0) { t1 = i; } else { if (t2 < 0) { t2 = i; } } }
+    }
+    if (t1 < 0 || t1 - a > 19) { return; }
+    strSub(pZeit, X, a, t1 - a);
+    int e1 = e;
+    if (t2 >= 0) { e1 = t2; }
+    if (e1 - t1 - 1 > 0 && e1 - t1 - 1 < 23) { strSub(jsT, X, t1 + 1, e1 - t1 - 1); pV1 = strToFloat(jsT); pOk1 = 1; }
+    if (t2 >= 0 && e - t2 - 1 > 0 && e - t2 - 1 < 23) { strSub(jsT, X, t2 + 1, e - t2 - 1); pV2 = strToFloat(jsT); pOk2 = 1; }
+}
+
+// 1.1.9: nach dem Start die letzten zwei Zeilen von /smgw_heute.txt fuer JsonCall lesen
+void leseHeuteJson() {
+    if (fileExists("/smgw_heute.txt") == 0) { return; }
+    int h = fileOpen("/smgw_heute.txt", 0);
+    if (h < 0) { return; }
+    fileSeek(h, 0, 2);
+    int sz = fileTell(h);
+    int off = sz - 200;
+    if (off < 0) { off = 0; }
+    fileSeek(h, off, 0);
+    int n = fileRead(h, X, 200);
+    fileClose(h);
+    if (n <= 0) { X[0] = 0; return; }
+    X[n] = 0;
+    int e2 = n;
+    while (e2 > 0 && (X[e2 - 1] == '\n' || X[e2 - 1] == '\r')) { e2 = e2 - 1; }
+    int a2 = e2;
+    while (a2 > 0 && X[a2 - 1] != '\n') { a2 = a2 - 1; }
+    if (a2 == 0 && off > 0) { X[0] = 0; return; }   // Zeile nicht vollstaendig im Ausschnitt
+    parseZeile(a2, e2);
+    if (pZeit[0] == 0) { X[0] = 0; return; }
+    scopy(jsZeit, pZeit);
+    float b2 = pV1; float g2 = pV2; int ok1 = pOk1; int ok2 = pOk2;
+    jsOk = ok1; jsEinOk = ok2; jsBez = b2; jsEin = g2; jsWBOk = 0; jsWEOk = 0;
+    if (a2 > 0) {
+        int e1 = a2 - 1;
+        while (e1 > 0 && X[e1 - 1] == '\r') { e1 = e1 - 1; }
+        int a1 = e1;
+        while (a1 > 0 && X[a1 - 1] != '\n') { a1 = a1 - 1; }
+        if (a1 > 0 || off == 0) {
+            parseZeile(a1, e1);
+            if (ok1 == 1 && pOk1 == 1) { jsWB = (b2 - pV1) * 4000.0; jsWBOk = 1; }
+            if (ok2 == 1 && pOk2 == 1) { jsWE = (g2 - pV2) * 4000.0; jsWEOk = 1; }
+        }
+    }
+    X[0] = 0;
+}
+
+// 1.1.9: MQTT-Telemetrie (tele/<topic>/SENSOR)
+void JsonCall() {
+    if (jsOk == 0 && jsEinOk == 0) { return; }
+    sprintf(jsB, ",\"SMGW\":{\"Zeit\":\"%s\"", jsZeit);
+    if (jsOk == 1) { sprintfAppend(jsB, ",\"Bezug_kWh\":%.4f", jsBez); }
+    if (jsEinOk == 1) { sprintfAppend(jsB, ",\"Einspeisung_kWh\":%.4f", jsEin); }
+    if (jsWBOk == 1) { sprintfAppend(jsB, ",\"Leistung_Bezug_W\":%.0f", jsWB); }
+    if (jsWEOk == 1) { sprintfAppend(jsB, ",\"Leistung_Einspeisung_W\":%.0f", jsWE); }
+    if (ftpOkJs >= 0) { sprintfAppend(jsB, ",\"FTP_ok\":%d", ftpOkJs); }   // 1.1.11
+    strcat(jsB, "}");
+    responseAppend(jsB);
+}
+// v016: Anmeldung + Zaehlerseite; einmal neu, wenn die Anfrage auf einer weiterverwendeten Verbindung ohne
+// Antwort blieb (Stufe 2/3). Die Anfrage hat dann beim Gateway keine Antwort erzeugt -> kein Fehlversuch.
+int anmeldenSicher() {
+    int r = anmelden();
+    if (r == 1) { r = holeZaehler(); }
+    if (r == 0 && anmeldungOk == 1 && dNeu == 0 && (dStufe == 2 || dStufe == 3) && fLock == 0) {   // v017: anmeldungOk
+        addLog("SMG: Anmeldung erneut mit neuer Verbindung");
+        trenne();
+        delay(3000);
+        r = anmelden();
+        if (r == 1) { r = holeZaehler(); }
+        if (r == 1) { errText[0] = 0; errZeit[0] = 0; }
+    }
+    if (r == 1) { anmeldungOk = 1; }   // v017
+    return r;
+}
+
+
+// ── eine komplette Sitzung ──────────────────────────────────────────────────
+// mitTagen = fehlende ganze Tage holen, mitHeute = heutigen Tag holen
+// v013: Client-Zertifikat fuer diese Sitzung laden (oder abschalten)
+// v020: Zertifikat geaendert? -> anmeldungOk loeschen (B2 ist vor dem Abruf frei)
+void certPruefen() {
+    md_hex[0] = 0;
+    int ks = -1;
+    if (fileExists("/smgw_cert.secret") == 1 && fileExists("/smgw_key.secret") == 1) {
+        int h = fileOpen("/smgw_cert.secret", 0);
+        if (h >= 0) {
+            int n = fileRead(h, B2, 3000);
+            fileClose(h);
+            if (n > 0) { md5(B2, n, md_bin); bin2hex(md_bin, 16, md_hex); }
+            B2[0] = 0;
+        }
+        ks = fileSize("/smgw_key.secret");
+    }
+    if (strcmp(md_hex, certFp) != 0 || ks != certKs) {
+        anmeldungOk = 0;
+        scopy(certFp, md_hex);
+        certKs = ks;
+    }
+}
+
+void certLaden() {
+    certPruefen();                               // v020
+    certAnt[0] = 0;
+    if (fileExists("/smgw_cert.secret") == 1 && fileExists("/smgw_key.secret") == 1) {
+        tasmCmd("TinyCTlsCert /smgw_cert.secret /smgw_key.secret", certAnt);
+        if (strFind(certAnt, "\"loaded\":1") >= 0) { certSt = 1; }
+        else {
+            if (certSt != 2) { addLog("SMG: Zertifikat nicht geladen (Firmware ohne TinyCTlsCert oder Datei fehlerhaft)"); }
+            certSt = 2;
+        }
+    } else {
+        if (certSt != 0) { tasmCmd("TinyCTlsCert 0", certAnt); }
+        certSt = 0;
+    }
+    certAnt[0] = 0;
+}
+
+// v025: Suchstand vor dem ersten Messwert sichern (letzter abgefragter leerer Tag)
+void schreibeLeer() {
+    if (ersterTag[0] != 0 || letzterTag[0] == 0) { return; }
+    sprintf(fnZ, "/%s_leer.txt", pre);           // v027
+    int hl = fileOpen(fnZ, 1);
+    if (hl >= 0) { sprintf(dTmp, "%s\n", letzterTag); fileWrite(hl, dTmp, strlen(dTmp)); fileClose(hl); }
+}
+
+int sitzung(int mitTagen, int mitHeute) {
+    busy = 1;
+    tageHeute = 0;
+    nLeer = 0;                                   // v024
+    if (zn == 1) { certLaden(); }                // v013
+    else {                                       // v027: Zugang 2 nie mit dem Zertifikat von Zugang 1
+        if (certSt != 0) { certAnt[0] = 0; tasmCmd("TinyCTlsCert 0", certAnt); certAnt[0] = 0; }
+    }
+    schreibeStatus();
+    int ok = 0;
+    if (mitTagen == 1) {                     // ersten Tag VOR der Anmeldung bestimmen und pruefen
+        if (letzterTag[0] == 0) { scopy(tagLauf, startTag); } else { tagPlus(tagLauf, letzterTag, 1); }
+        if (datumOk(tagLauf) == 0 || datumOk(gestern) == 0) {
+            sprintf(X, "Datum ungueltig ('%s' / gestern '%s') - kein Abruf", tagLauf, gestern);
+            setErr(X);
+            busy = 0;
+            return 0;
+        }
+    }
+    if (anmeldenSicher() == 1) {             // v016
+        ok = 1;
+        if (mitTagen == 1) {
+            int k = 0;
+            int neuAn = 0;                   // Neuanmeldungen in dieser Sitzung (max. 2)
+            while (ok == 1 && k < MAX_TAGE && strcmp(tagLauf, gestern) <= 0) {
+                if (datumOk(tagLauf) == 0 || datumOk(gestern) == 0) {
+                    sprintf(X, "Datum ungueltig ('%s' / gestern '%s') - Abbruch", tagLauf, gestern);
+                    setErr(X);
+                    ok = 0;
+                    break;
+                }
+                int r = holeTag(tagLauf);
+                if (r == 0 && fLock == 0 && fUnerl == 0 && fParam == 0) {   // abgerissen: einmal neu verbinden
+                    addLog("SMG: Tag %s erneut mit neuer Verbindung", tagLauf);
+                    trenne();
+                    delay(3000);
+                    r = holeTag(tagLauf);
+                    if (r == 1) { errText[0] = 0; errZeit[0] = 0; }
+                }
+                if (r == 0 && fUnerl == 1 && neuAn < 2) {           // Sitzung abgelaufen: neu anmelden
+                    neuAn = neuAn + 1;
+                    addLog("SMG: Tag %s - Sitzung abgelaufen? neu anmelden (%d)", tagLauf, neuAn);
+                    trenne();
+                    delay(3000);
+                    if (anmeldenSicher() == 1) { r = holeTag(tagLauf); }   // v016
+                    if (r == 1) { errText[0] = 0; errZeit[0] = 0; }
+                }
+                if (r == 0) { ok = 0; }
+                else if (nWerte == 0 && ersterTag[0] == 0 && fKeine == 0) {   // v025: weder Werte noch "Keine Zaehlerdaten"
+                    sprintf(X, "Tag %s: keine Werte erkannt und kein Hinweis 'Keine Zaehlerdaten' - Abruf angehalten", tagLauf);
+                    setErr(X);
+                    ok = 0;
+                }
+                else if (nWerte == 0 && ersterTag[0] == 0) {   // v024: vor dem ersten Messwert - nichts speichern
+                    if (nLeer == 0) { scopy(leerVon, tagLauf); }
+                    nLeer = nLeer + 1;
+                    scopy(letzterTag, tagLauf);
+                    if (nLeer % 50 == 0) { schreibeLeer(); schreibeStatus(); }   // v025: Suchstand zwischendurch sichern (1.1.2: auch im Status)
+                    tagPlus(tagLauf, letzterTag, 1);
+                    k = k + 1;
+                    delay(200);
+                }
+                else {
+                    int n = speichereTag();
+                    if (n < 0) { ok = 0; break; }       // 1.1.2: Tag nicht abhaken, naechste Sitzung holt ihn erneut
+                    scopy(letzterTag, tagLauf);
+                    if (ersterTag[0] == 0 && n > 0) {           // v024: erster Messwert
+                        scopy(ersterTag, tagLauf);
+                        sprintf(fnZ, "/%s_leer.txt", pre);   // v027
+                        fileDelete(fnZ);
+                    }
+                    tageHeute = tageHeute + 1;
+                    sprintf(X, "SMG%s: Tag %s gespeichert (%d Viertelstunden, %d Werte)", zTag, tagLauf, n, nWerte);   // v027
+                    addLog(X);
+                    schreibeStatus();
+                    tagPlus(tagLauf, letzterTag, 1);
+                    k = k + 1;
+                    delay(200);
+                }
+            }
+        }
+        if (nLeer > 0) {                             // v024
+            sprintf(X, "SMG%s: %d Tage ohne Zaehlerdaten uebersprungen (%s bis %s)", zTag, nLeer, leerVon, letzterTag);   // v027
+            addLog(X);
+            if (ersterTag[0] == 0) { schreibeLeer(); }
+        }
+        if (ok == 1 && mitHeute == 1) {
+            int rh = holeTag(heute);
+            if (rh == 0 && fLock == 0 && fUnerl == 0 && fParam == 0) {   // v011: abgerissen -> einmal neu verbinden (wie beim Nachholen)
+                addLog("SMG: laufender Tag erneut mit neuer Verbindung");
+                trenne();
+                delay(3000);
+                rh = holeTag(heute);
+                if (rh == 1) { errText[0] = 0; errZeit[0] = 0; }
+            }
+            if (rh == 1) { speichereHeute(); } else { ok = 0; }
+        }
+    }
+    if (ok == 1 && zn == 1 && strcmp(fwTag, heute) != 0) { holeFw(); holeCert(); }   // v008/v021 (v027: nur Zugang 1)
+    abmelden();
+    trenne();
+    busy = 0;
+    if (zn == 1 && z2Da == 1) { kette = 1; }      // v027: Zaehler 2 folgt -> Status bleibt "aktiv"
+    if (ok == 1) { timeStamp(okZeit); errText[0] = 0; backoff = 3600; }
+    schreibeStatus();
+    return ok;
+}
+
+
+// ── v009: FTP-Sicherung ─────────────────────────────────────────────────────
+void fTrim() {
+    int n = strlen(V9);
+    while (n > 0 && (V9[n - 1] == '\r' || V9[n - 1] == ' ' || V9[n - 1] == '\n')) { n = n - 1; V9[n] = 0; }
+}
+
+// /smgw_ftp.cfg -> /smgw_ftp.secret (nur wenn es die .secret noch nicht gibt)
+void ftpUmzug() {
+    int h = fileOpen("/smgw_ftp.secret", 0);
+    if (h >= 0) { fileClose(h); return; }
+    h = fileOpen("/smgw_ftp.cfg", 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, fBuf, 400);
+    fileClose(h);
+    if (n <= 0) { return; }
+    int w = fileOpen("/smgw_ftp.secret", 1);
+    if (w < 0) { addLog("SMG: /smgw_ftp.secret nicht schreibbar - alte Datei bleibt"); return; }
+    fileWrite(w, fBuf, n);
+    fileClose(w);
+    h = fileOpen("/smgw_ftp.secret", 0);
+    int m = -1;
+    if (h >= 0) { m = fileRead(h, fBuf2, 400); fileClose(h); }
+    int gleich = 0;
+    if (m == n) { gleich = 1; }
+    int i = 0;
+    while (gleich == 1 && i < n) { if (fBuf[i] != fBuf2[i]) { gleich = 0; } i = i + 1; }
+    fBuf[0] = 0; fBuf2[0] = 0;
+    if (gleich == 1) { fileDelete("/smgw_ftp.cfg"); addLog("SMG: FTP-Zugang nach /smgw_ftp.secret umgezogen, alte Datei geloescht"); }
+    else { addLog("SMG: FTP-Umzug nicht bestaetigt - alte Datei bleibt"); }
+}
+
+int ftpCfg() {
+    fH[0] = 0; fU[0] = 0; fP[0] = 0; fD[0] = 0;
+    int h = fileOpen("/smgw_ftp.secret", 0);
+    if (h < 0) { return 0; }
+    int n = fileRead(h, fBuf, 400);
+    fileClose(h);
+    if (n <= 0) { return 0; }
+    fBuf[n] = 0;
+    if (webParse(fBuf, "\n", 1, V9) > 0) { fTrim(); scopy(fH, V9); }
+    if (webParse(fBuf, "\n", 2, V9) > 0) { fTrim(); scopy(fU, V9); }
+    if (webParse(fBuf, "\n", 3, V9) > 0) {       // Passwort: nur das Zeilenende abschneiden
+        int i = 0;
+        while (V9[i] != 0 && V9[i] != '\r' && V9[i] != '\n') { i = i + 1; }
+        V9[i] = 0;
+        scopy(fP, V9);
+    }
+    if (webParse(fBuf, "\n", 4, V9) > 0) { fTrim(); scopy(fD, V9); }
+    fBuf[0] = 0; V9[0] = 0;
+    int q = strFind(fH, "://");
+    if (q >= 0) { strSub(fTmp, fH, q + 3, 0); scopy(fH, fTmp); }
+    q = strlen(fH);
+    if (q > 0 && fH[q - 1] == '/') { fH[q - 1] = 0; }
+    q = strlen(fD);
+    if (q > 0 && fD[q - 1] == '/') { fD[q - 1] = 0; }
+    if (fH[0] == 0) { return 0; }
+    return 1;
+}
+
+int fGroesse() {
+    int h = fileOpen(fLok, 0);
+    if (h < 0) { return -1; }
+    fileSeek(h, 0, 2);
+    int g = fileTell(h);
+    fileClose(h);
+    return g;
+}
+
+void fPosLesen() {
+    fMon[0] = 0; fMsz = -1; fTsz = -1; fLsz = -1;
+    int h = fileOpen("/smgw_ftp.pos", 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, fBuf, 120);
+    fileClose(h);
+    if (n <= 0) { return; }
+    fBuf[n] = 0;
+    if (webParse(fBuf, "\n", 1, V9) > 0) { fTrim(); strSub(fMon, V9, 0, 7); }
+    if (webParse(fBuf, "\n", 2, V9) > 0) { fTrim(); fMsz = atoi(V9); }
+    if (webParse(fBuf, "\n", 3, V9) > 0) { fTrim(); fTsz = atoi(V9); }
+    if (webParse(fBuf, "\n", 4, V9) > 0) { fTrim(); if (V9[0] != 0) { fLsz = atoi(V9); } }   // 1.1.11
+    if (webParse(fBuf, "\n", 5, V9) > 0) {       // 1.1.11: nur ein gueltiges Datum uebernehmen
+        fTrim();
+        if (strlen(V9) == 10 && V9[4] == '-' && V9[7] == '-') { scopy(ftpOkTag, V9); }
+    }
+    if (strlen(fMon) != 7 || fMon[4] != '-') { fMon[0] = 0; fMsz = -1; }
+}
+
+void fPosSchreiben() {
+    int h = fileOpen("/smgw_ftp.pos", 1);
+    if (h < 0) { return; }
+    sprintf(fBuf, "%s\n%d\n%d\n%d\n%s\n", fMon, fMsz, fTsz, fLsz, ftpOkTag);   // 1.1.11: Zeilen 4 + 5
+    fileWrite(h, fBuf, strlen(fBuf));
+    fileClose(h);
+}
+
+void fMonPlus() {
+    strSub(fTmp, fMon, 0, 4);
+    int y = atoi(fTmp);
+    strSub(fTmp, fMon, 5, 2);
+    int m = atoi(fTmp) + 1;
+    if (m > 12) { m = 1; y = y + 1; }
+    sprintf(fMon, "%04d-%02d", y, m);
+}
+
+// eine Datei (fLok) ganz senden; 0 = ok
+int fSende() {
+    if (fD[0] != 0) { sprintf(fRem, "%s%s", fD, fLok); } else { scopy(fRem, fLok); }
+    int r = ftpPut(fRem, fLok, 0);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+// Restore: Datei fLok vom Server holen, wenn sie dort GROESSER ist als hier (oder hier fehlt). 1 = geholt, 0 = nicht noetig, <0 Fehler
+int fHole() {
+    if (fD[0] != 0) { sprintf(fRem, "%s%s", fD, fLok); } else { scopy(fRem, fLok); }
+    int rs = ftpSize(fRem);
+    if (rs <= 0) { return 0; }
+    int g = fGroesse();
+    if (g >= rs) { return 0; }
+    fileDelete("/smgw_rest.tmp");
+    int r = ftpGet(fRem, "/smgw_rest.tmp");       // erst in eine Hilfsdatei: bei Fehler bleibt die alte Datei
+    if (r != rs) { fileDelete("/smgw_rest.tmp"); return -20; }
+    int hi = fileOpen("/smgw_rest.tmp", 0);
+    if (hi < 0) { return -21; }
+    int ho = fileOpen(fLok, 1);
+    if (ho < 0) { fileClose(hi); return -22; }
+    int n = fileRead(hi, fBuf, 400);
+    while (n > 0) { fileWrite(ho, fBuf, n); n = fileRead(hi, fBuf, 400); }
+    fileClose(ho); fileClose(hi);
+    fileDelete("/smgw_rest.tmp");
+    fBuf[0] = 0;
+    return 1;
+}
+
+void ftpRestore() {
+    timeStamp(ftpZeit);
+    if (ftpCfg() == 0) { ftpRes = 2; scopy(ftpText, "Restore: kein FTP-Ziel eingerichtet"); schreibeStatus(); return; }
+    int r = ftpOpen(fH, fU, fP);
+    fP[0] = 0;
+    if (r != 0) { ftpRes = 2; sprintf(ftpText, "Restore: Server nicht erreichbar oder Anmeldung abgelehnt (%d)", r); schreibeStatus(); return; }
+    int anz = 0;
+    int k = 0;
+    scopy(fLok, "/smgw_cfg.txt"); k = fHole(); if (k > 0) { anz = anz + 1; }
+    if (k >= 0) { scopy(fLok, "/smgw_tage.txt"); k = fHole(); if (k > 0) { anz = anz + 1; } }
+    leseErsterTag();                             // v024: Monate ab dem ersten Tag mit Werten
+    if (ersterTag[0] != 0) { strSub(fMon, ersterTag, 0, 7); } else { strSub(fMon, startTag, 0, 7); }
+    strSub(fCur, heute, 0, 7);
+    int runde = 0;
+    while (k >= 0 && runde < 600) {
+        sprintf(fLok, "/smgw_%s.txt", fMon);
+        k = fHole();
+        if (k > 0) { anz = anz + 1; }
+        if (strcmp(fMon, fCur) >= 0) { break; }
+        fMonPlus();
+        runde = runde + 1;
+    }
+    // 1.1.11: Logbuch - nur wenn es auf dem Server groesser ist; dann auch den Stand (_bis) vom Server,
+    // damit das naechste Herunterladen am richtigen Tag weitermacht (der Server hat beide immer zusammen)
+    if (k >= 0) {
+        scopy(fLok, "/smgw_logbuch.txt"); k = fHole();
+        if (k > 0) {
+            anz = anz + 1;
+            scopy(fLok, "/smgw_logbuch_bis.txt");
+            if (fD[0] != 0) { sprintf(fRem, "%s%s", fD, fLok); } else { scopy(fRem, fLok); }
+            if (ftpSize(fRem) > 0) {
+                fileDelete("/smgw_logbuch_bis.txt");     // gleich gross wie der alte Stand -> sonst holt fHole ihn nicht
+                k = fHole(); if (k > 0) { anz = anz + 1; }
+            }
+            lbLeseBis();
+        }
+    }
+    ftpClose();
+    leseCfg();
+    leseLetzterTag();
+    leseLeer();                                  // v024
+    if (k >= 0) { ftpRes = 1; sprintf(ftpText, "Restore: %d Datei(en) vom Server geholt", anz); }
+    else { ftpRes = 2; sprintf(ftpText, "Restore: Fehler %d nach %d Datei(en)", k, anz); }
+    sprintf(X, "SMG: %s", ftpText);
+    addLog(X);
+    schreibeStatus();
+}
+
+void ftpSichern() {
+    timeStamp(ftpZeit);
+    if (ftpCfg() == 0) {
+        ftpRes = 0; scopy(ftpText, "kein FTP-Ziel eingerichtet (/smgw_ftp.secret fehlt)"); ftpRef[0] = 0; ftpOkJs = -1;   // 1.1.11: ohne Ziel keine Warnung
+        scopy(ftpTag, heute); schreibeStatus(); return;
+    }
+    fPosLesen();
+    if (ftpForce == 2 || fMon[0] == 0) {         // v024: ab dem ersten Tag mit Werten
+        if (ersterTag[0] != 0) { strSub(fMon, ersterTag, 0, 7); } else { strSub(fMon, heute, 0, 7); }
+        fMsz = -1; fTsz = -1;
+    }
+    if (ftpForce == 2) { fLsz = -1; }            // 1.1.11: Sync sendet auch das Logbuch
+    strSub(fCur, heute, 0, 7);
+    int r = ftpOpen(fH, fU, fP);
+    fP[0] = 0;
+    if (r != 0) {
+        ftpRes = 2; ftpNext = tasm_uptime + 3600; if (ftpRef[0] == 0) { scopy(ftpRef, heute); }   // 1.1.11
+        if (r == -3) { scopy(ftpText, "Anmeldung abgelehnt (Benutzer/Passwort)"); }
+        else { sprintf(ftpText, "Server nicht erreichbar (%d)", r); }
+        schreibeStatus(); addLog("SMG: FTP-Sicherung fehlgeschlagen"); return;
+    }
+    int anz = 0;
+    r = 0;
+    scopy(fLok, "/smgw_tage.txt");
+    int g = fGroesse();
+    if (g > 0 && g != fTsz) { r = fSende(); if (r == 0) { fTsz = g; anz = anz + 1; fPosSchreiben(); } }
+    int runde = 0;
+    while (r == 0 && runde < 600) {
+        sprintf(fLok, "/smgw_%s.txt", fMon);
+        g = fGroesse();
+        if (g > 0 && g != fMsz) {
+            r = fSende();
+            if (r != 0) { break; }
+            anz = anz + 1;
+            fMsz = g;
+            fPosSchreiben();
+        }
+        if (strcmp(fMon, fCur) >= 0) { break; }
+        fMonPlus(); fMsz = -1; fPosSchreiben();      // vergangener Monat ist vollstaendig gesendet
+        runde = runde + 1;
+    }
+    // Einstellungen immer mit (klein); bei Sync (ftpForce 2) auch die Seite
+    if (r == 0) { scopy(fLok, "/smgw_cfg.txt"); if (fGroesse() > 0) { r = fSende(); } }
+    // 1.1.11: Logbuch, wenn es sich seit der letzten Sicherung geaendert hat; danach der Stand (_bis, 11 Byte)
+    if (r == 0) {
+        scopy(fLok, "/smgw_logbuch.txt");
+        g = fGroesse();
+        if (g > 0 && g != fLsz) {
+            r = fSende();
+            if (r == 0) { anz = anz + 1; fLsz = g; fPosSchreiben(); }
+        }
+    }
+    if (r == 0) { scopy(fLok, "/smgw_logbuch_bis.txt"); if (fGroesse() > 0) { r = fSende(); } }
+    if (r == 0 && ftpForce == 2) {
+        scopy(fLok, "/smgw.html"); if (fGroesse() > 0) { r = fSende(); if (r == 0) { anz = anz + 1; } }
+        if (r == 0) { scopy(fLok, "/smgw.html.gz"); if (fGroesse() > 0) { r = fSende(); if (r == 0) { anz = anz + 1; } } }
+    }
+    ftpClose();
+    if (r == 0) {
+        ftpRes = 1; scopy(ftpTag, heute);
+        scopy(ftpOkTag, heute); scopy(ftpRef, heute); fPosSchreiben(); ftpChkNext = 0;   // 1.1.11
+        if (anz == 0) { scopy(ftpText, "aktuell, nichts Neues"); } else { sprintf(ftpText, "gesichert, %d Datei(en)", anz); }
+        if (ftpForce == 2) { sprintf(ftpText, "Sync: %d Datei(en) gesendet", anz); }
+    } else {
+        ftpRes = 2; ftpNext = tasm_uptime + 3600; if (ftpRef[0] == 0) { scopy(ftpRef, heute); }   // 1.1.11
+        if (r == -6) { sprintf(ftpText, "Zielordner fehlt oder kein Schreibrecht (%d Datei(en) gesendet)", anz); }
+        else { sprintf(ftpText, "Fehler %d nach %d Datei(en)", r, anz); }
+    }
+    sprintf(X, "SMG: FTP-Sicherung: %s", ftpText);
+    addLog(X);
+    schreibeStatus();
+}
+
+// ── Zeitsteuerung (eigener Task, TLS blockiert) ─────────────────────────────
+
+// v023: genau einen Tag zum Test abfragen, nichts speichern
+void testSitzung() {
+    busy = 1;
+    scopy(errAlt, errText); scopy(errZAlt, errZeit); backoffAlt = backoff;
+    certLaden();
+    addLog("SMG: Testtag %s - Abfrage startet", testTag);
+    if (anmeldenSicher() == 1) {
+        rohH = fileOpen("/smgw_testtag.secret", 1); rohN = 0; rohMax = 400000;   // v026; 1.1.4: .secret (Zaehlerkennung, Port 82 sperrt .secret)
+        int r = holeTag(testTag);
+        if (rohH >= 0) { fileClose(rohH); }
+        rohH = -1; rohMax = 150000;
+        int nq = 0;
+        for (int q = 0; q < 97; q++) { if (hv18[q] == 1) { nq = nq + 1; } }
+        sprintf(X, "SMG: Testtag %s: Ergebnis %d, HTTP %d, Laenge %d, gelesen %d, Werte %d, Viertelstunden %d", testTag, r, st, clen, rohN, nWerte, nq);
+        addLog(X);
+        sprintf(X, "SMG: Testtag %s: Token %d, Parameterfehler %d, Unerlaubter Zugriff %d, gesperrt %d, Keine Zaehlerdaten %d", testTag, gotTkn, fParam, fUnerl, fLock, fKeine);
+        addLog(X);
+        wantRows = 0;
+    } else {
+        addLog("SMG: Testtag %s - Anmeldung nicht gelungen, kein Tag abgefragt", testTag);
+    }
+    abmelden();
+    trenne();
+    busy = 0;
+    scopy(errText, errAlt); scopy(errZeit, errZAlt); backoff = backoffAlt;
+    schreibeStatus();
+}
+
+// 1.1.5: Zusatz in cIn pruefen: "action=<..log..>[&feld=wert..]", nur a-z A-Z 0-9 = & _ - : . + %, ohne tkn, nie logout
+int lbZusOk() {
+    int n = strlen(cIn);
+    if (n < 8 || n > 95) { return 0; }
+    for (int i = 0; i < n; i++) {
+        int c = cIn[i];
+        int ok = 0;
+        if (c >= 'a' && c <= 'z') { ok = 1; }
+        if (c >= 'A' && c <= 'Z') { ok = 1; }
+        if (c >= '0' && c <= '9') { ok = 1; }
+        if (c == '=' || c == '&' || c == '_' || c == '-' || c == ':' || c == '.' || c == '+' || c == '%') { ok = 1; }
+        if (ok == 0) { return 0; }
+    }
+    if (strFind(cIn, "action=") != 0) { return 0; }
+    if (strFind(cIn, "tkn") >= 0) { return 0; }
+    if (strFind(cIn, "logout") >= 0) { return 0; }
+    scopy(lbTmp, cIn);
+    int a = strFind(lbTmp, "&");
+    if (a >= 0) { lbTmp[a] = 0; }
+    if (strFind(lbTmp, "log") < 0 && strFind(lbTmp, "Log") < 0) { return 0; }
+    return 1;
+}
+
+// 1.1.5: Feldnamen (name='..'), Wert von action und Anzahl Tabellenzeilen der Logbuch-Antwort ins Log - keine Inhalte
+void lbMerk() {
+    if (strcmp(X, "tkn") == 0) { return; }
+    sprintf(lbTmp, " %s", X);
+    if (strFind(L, lbTmp) >= 0) { return; }
+    if (strlen(L) + strlen(lbTmp) > 190) { return; }
+    strcat(L, lbTmp);
+}
+void lbFelder() {
+    int h = fileOpen("/smgw_lbroh.secret", 0);
+    if (h < 0) { addLog("SMG: Logbuch: Datei nicht lesbar"); return; }
+    L[0] = 0; B[0] = 0; lbTr = 0;
+    int n = fileRead(h, T, 1000);
+    while (n > 0) {
+        T[n] = 0;
+        strcat(B, T);
+        int weiter = 1;
+        while (weiter == 1) {
+            int pn = strFind(B, "name='");
+            int pt = strFind(B, "<tr");
+            if (pt >= 0 && (pn < 0 || pt < pn)) {
+                lbTr = lbTr + 1;
+                strSub(B2, B, pt + 3, 0); strcpy(B, B2);
+            } else {
+                if (pn < 0) { weiter = 0; }
+                else {
+                    strSub(X, B, pn + 6, 220);
+                    int q = strFind(X, "'");
+                    if (q < 0) { weiter = 0; }
+                    else {
+                        if (q > 40) { q = 40; }
+                        X[q] = 0;
+                        int istAct = strcmp(X, "action");
+                        lbMerk();
+                        strSub(B2, B, pn + 6 + q, 0); strcpy(B, B2);
+                        if (istAct == 0) {
+                            int pv = strFind(B, "value='");
+                            if (pv >= 0 && pv < 20) {
+                                strSub(X, B, pv + 7, 60);
+                                int q2 = strFind(X, "'");
+                                if (q2 >= 0) { X[q2] = 0; sprintf(lbTmp, "=%s", X); if (strlen(L) + strlen(lbTmp) < 190) { strcat(L, lbTmp); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        int lb = strlen(B);
+        if (lb > 260) { strSub(B2, B, lb - 260, 0); strcpy(B, B2); }
+        n = fileRead(h, T, 1000);
+    }
+    fileClose(h);
+    B[0] = 0; B2[0] = 0; T[0] = 0;
+    sprintf(X, "SMG: Logbuch: %d Tabellenzeilen, Felder:", lbTr);
+    addLog(X);
+    strSub(X, L, 0, 100); addLog(X);
+    if (strlen(L) > 100) { strSub(X, L, 100, 100); addLog(X); }
+    L[0] = 0;
+}
+
+// 1.1.5: Rohabfrage (SMGWLogbuch action=..): Logbuch-Seite und optional eine zweite Anfrage roh nach /smgw_lbroh.secret,
+// nur Feldnamen ins Log (zum Erkunden; das Herunterladen fuer die Seite macht logbuchLauf)
+void logbuchSitzung() {
+    busy = 1;
+    scopy(errAlt, errText); scopy(errZAlt, errZeit); backoffAlt = backoff;
+    certLaden();
+    addLog("SMG: Logbuch - Abfrage startet");
+    if (anmeldenSicher() == 1) {
+        rohH = fileOpen("/smgw_lbroh.secret", 1); rohN = 0; rohMax = 400000;
+        flagsAus();
+        sprintf(post, "tkn=%s&action=logform", tkn);
+        int r = sendePost();
+        int st1 = st;
+        int n1 = rohN;
+        int r2 = -1;
+        if (r == 1 && gotTkn == 1 && fLock == 0 && fUnerl == 0 && fParam == 0 && lbZus[0] != 0) {
+            flagsAus();
+            sprintf(post, "tkn=%s&%s", tkn, lbZus);
+            r2 = sendePost();
+        }
+        if (rohH >= 0) { fileClose(rohH); }
+        rohH = -1; rohMax = 150000;
+        sprintf(X, "SMG: Logbuch: Seite %d (HTTP %d, %d Byte), Abfrage %d (HTTP %d, %d Byte)", r, st1, n1, r2, st, rohN - n1);
+        addLog(X);
+        sprintf(X, "SMG: Logbuch: Token %d, Parameterfehler %d, Unerlaubter Zugriff %d, gesperrt %d", gotTkn, fParam, fUnerl, fLock);
+        addLog(X);
+    } else {
+        addLog("SMG: Logbuch - Anmeldung nicht gelungen");
+    }
+    abmelden();
+    trenne();
+    lbFelder();
+    busy = 0;
+    scopy(errText, errAlt); scopy(errZeit, errZAlt); backoff = backoffAlt;
+    schreibeStatus();
+}
+
+// ── 1.1.5: Logbuch herunterladen (Knopf "Logbuch herunterladen" bzw. SMGWLogbuch) ────────────────
+// Das Gateway liefert je Abfrage hoechstens 100 Eintraege -> Tag fuer Tag (action=log&from=TAG&to=TAG).
+// /smgw_logbuch.txt        je Eintrag eine Zeile "Zeit<TAB>Stufe<TAB>ID<TAB>Status<TAB>Nachricht" (ganze Tage bis gestern,
+//                             angehaengt; Umlaute als HTML-Zeichen wie vom Gateway). Anmeldungen des Lesers (ID 10228) weggelassen.
+// /smgw_logbuch_heute.txt  dasselbe nur fuer heute (bei jedem Herunterladen neu)
+// /smgw_logbuch_bis.txt       letzter vollstaendig gespeicherter Tag; das naechste Herunterladen beginnt am Tag danach
+// Die Rohantwort enthaelt Benutzer-Kennung, Zaehlernummer und Gateway-ID: sie liegt nur kurz als /smgw_lbroh.secret und wird danach
+// geloescht. In die .txt kommen Kennungen NIE: jedes Wort mit Buchstaben UND mind. 4 Ziffern wird "***" (lbMaske) - die .txt ist wie die
+// Zaehlerdaten ohne Anmeldung lesbar (Port 82, /smgwf). Datum/Uhrzeit (nur Ziffern und Zeichen) bleiben.
+
+// Nachricht lbTxt mit unkenntlichen Kennungen hinten an lbZ anhaengen
+void lbMaske() {
+    int o = strlen(lbZ);
+    int i = 0; int w0 = 0; int nb = 0; int nd = 0;
+    int fertig = 0;
+    while (fertig == 0 && i < 480 && o < 600) {
+        int c = lbTxt[i];
+        if (c == ' ' || c == 0) {
+            if (i > w0) {
+                if (nb > 0 && nd >= 4) { lbZ[o] = '*'; lbZ[o + 1] = '*'; lbZ[o + 2] = '*'; o = o + 3; }
+                else { for (int k = w0; k < i; k++) { if (o < 600) { lbZ[o] = lbTxt[k]; o = o + 1; } } }
+            }
+            if (c == 0) { fertig = 1; }
+            else { lbZ[o] = ' '; o = o + 1; }
+            w0 = i + 1; nb = 0; nd = 0;
+        } else {
+            if (c >= '0' && c <= '9') { nd = nd + 1; }
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { nb = nb + 1; }
+        }
+        i = i + 1;
+    }
+    lbZ[o] = 0;
+}
+
+void lbLeseBis() {
+    lbBis[0] = 0;
+    if (fileExists("/smgw_logbuch_bis.txt") == 0) { return; }
+    int h = fileOpen("/smgw_logbuch_bis.txt", 0);
+    if (h < 0) { return; }
+    int n = fileRead(h, lbTmp, 20);
+    fileClose(h);
+    if (n >= 10) { lbTmp[10] = 0; if (lbTmp[4] == '-' && lbTmp[7] == '-') { scopy(lbBis, lbTmp); } }
+}
+void lbSchreibeBis() {
+    int h = fileOpen("/smgw_logbuch_bis.txt", 1);
+    if (h < 0) { return; }
+    sprintf(lbTmp, "%s\n", lbBis);
+    fileWrite(h, lbTmp, strlen(lbTmp));
+    fileClose(h);
+}
+
+// Wert einer Spalte aus X (X beginnt hinter "table_logs_col_"): a = Position von '>', e = von '<'
+void lbFeld(int sp, int a, int e) {
+    X[e] = 0;
+    if (sp == 4) { strSub(lbTxt, X, a + 1, 470); }
+    else {
+        strSub(lbTmp, X, a + 1, 22);
+        if (sp == 1) { scopy(lbZeit, lbTmp); }
+        if (sp == 2) { scopy(lbLev, lbTmp); }
+        if (sp == 3) { scopy(lbId, lbTmp); }
+        if (sp == 5) { scopy(lbSt, lbTmp); }
+    }
+}
+
+// Rohantwort /smgw_lbroh.secret in Zeilen fuer Datei ho umsetzen. Rueckgabe: geschriebene Eintraege, -1 = Datei fehlt
+int lbParse(int ho) {
+    int h = fileOpen("/smgw_lbroh.secret", 0);
+    if (h < 0) { return -1; }
+    int nz = 0;
+    lbRows = 0; lbTab = 0; lbLeer = 0;
+    B[0] = 0;
+    lbZeit[0] = 0; lbLev[0] = 0; lbId[0] = 0; lbSt[0] = 0; lbTxt[0] = 0;
+    int n = fileRead(h, T, 1000);
+    while (n > 0) {
+        T[n] = 0;
+        strcat(B, T);
+        if (lbTab == 0 && strFind(B, "<table id=\"log\"") >= 0) { lbTab = 1; }
+        if (lbLeer == 0 && strFind(B, "Keine Daten vorhanden") >= 0) { lbLeer = 1; }   // 1.1.10 (B behaelt 40 Zeichen Rest -> auch ueber Blockgrenzen)
+        int weiter = 1;
+        while (weiter == 1) {
+            int p = strFind(B, "table_logs_col_");
+            if (p < 0) {
+                int lb = strlen(B);
+                if (lb > 40) { strSub(B2, B, lb - 40, 0); strcpy(B, B2); }
+                weiter = 0;
+            } else {
+                strSub(X, B, p + 15, 500);
+                int a = strFind(X, ">");
+                int e = -1;
+                if (a >= 0) { e = strFind(X, "</td>"); }
+                if (a < 0 || (e < 0 && strlen(X) < 500)) {
+                    strSub(B2, B, p, 0); strcpy(B, B2);      // Wert noch nicht ganz da -> naechsten Block lesen
+                    weiter = 0;
+                } else {
+                    if (e < 0) { e = 499; }                  // ueberlanger Text: abschneiden
+                    int sp = 0;
+                    if (strFind(X, "zeit") == 0) { sp = 1; }
+                    if (strFind(X, "loglevel") == 0) { sp = 2; }
+                    if (strFind(X, "logid") == 0) { sp = 3; }
+                    if (strFind(X, "msgtext") == 0) { sp = 4; }
+                    if (strFind(X, "outcome") == 0) { sp = 5; }
+                    if (sp > 0) { lbFeld(sp, a, e); }
+                    strSub(B2, B, p + 15 + e, 0); strcpy(B, B2);
+                    if (sp == 5) {                           // Zeile fertig
+                        lbRows = lbRows + 1;
+                        if (strcmp(lbId, "10228") != 0) {
+                            int k = 0;
+                            while (lbTxt[k] != 0) { if (lbTxt[k] == 9 || lbTxt[k] == 10 || lbTxt[k] == 13) { lbTxt[k] = ' '; } k = k + 1; }
+                            sprintf(lbZ, "%s\t%s\t%s\t%s\t", lbZeit, lbLev, lbId, lbSt);
+                            lbMaske();                       // Kennungen -> ***
+                            strcat(lbZ, "\n");
+                            fileWrite(ho, lbZ, strlen(lbZ));
+                            nz = nz + 1;
+                        }
+                        lbZeit[0] = 0; lbLev[0] = 0; lbId[0] = 0; lbSt[0] = 0; lbTxt[0] = 0;
+                    }
+                }
+            }
+        }
+        n = fileRead(h, T, 1000);
+    }
+    fileClose(h);
+    B[0] = 0; B2[0] = 0; T[0] = 0; X[0] = 0; lbZ[0] = 0; lbTxt[0] = 0;
+    return nz;
+}
+
+// Logbuch-Seite einmal aufrufen (wie im Browser vor der ersten Abfrage). 1 = ok
+int lbForm() {
+    flagsAus();
+    sprintf(post, "tkn=%s&action=logform", tkn);
+    int r = sendePost();
+    if (r == 0 || gotTkn == 0 || fLock == 1 || fUnerl == 1 || fParam == 1) { return 0; }
+    return 1;
+}
+
+// eine Logbuch-Anfrage fuer Tag d (Rohantwort nach /smgw_lbroh.secret). 1 = ok
+int lbHole(char d[]) {
+    flagsAus();
+    sprintf(post, "tkn=%s&action=log&from=%s&to=%s", tkn, d, d);
+    rohH = fileOpen("/smgw_lbroh.secret", 1); rohN = 0; rohMax = 400000;
+    int r = sendePost();
+    if (rohH >= 0) { fileClose(rohH); }
+    rohH = -1; rohMax = 150000;
+    // Woerter wie "gesperrt" / "Unerlaubter Zugriff" koennen im Logbuch als normale Eintraege stehen (03.02.2026: Fehlalarm)
+    // -> hier zaehlen nur Antwort + neuer Token; ob die Logbuch-Tabelle da ist, prueft lbParse (lbTab)
+    if (r == 0 || gotTkn == 0) { return 0; }
+    return 1;
+}
+
+// Tag d holen (bei Abriss einmal neu verbinden und anmelden) und als Zeilen nach ho. Rueckgabe Eintraege, -1 = Fehler
+int lbTag(char d[], int ho) {
+    int r = lbHole(d);
+    if (r == 0 && fLock == 1 && gotTkn == 0) { addLog("SMG: Logbuch %s: Gateway meldet Sperre - Abbruch", d); return -1; }   // echte Sperre: nicht neu anmelden
+    if (r == 0) {
+        addLog("SMG: Logbuch %s erneut mit neuer Anmeldung", d);
+        trenne();
+        delay(3000);
+        if (anmeldenSicher() == 1 && lbForm() == 1) { r = lbHole(d); }
+    }
+    if (r == 0) { return -1; }
+    int n = lbParse(ho);
+    if (lbTab == 0 && lbLeer == 1) { addLog("SMG: Logbuch %s: keine Eintraege (Gateway: Keine Daten vorhanden)", d); return 0; }   // 1.1.10
+    if (lbTab == 0) { addLog("SMG: Logbuch %s: Antwort ohne Logbuch-Tabelle", d); return -1; }
+    if (lbRows >= 100) { addLog("SMG: Logbuch %s: %d Zeilen - Gateway liefert hoechstens 100, evtl. unvollstaendig", d, lbRows); }
+    return n;
+}
+
+void logbuchLauf() {
+    busy = 1; lbAktiv = 1; lbFehler[0] = 0;
+    scopy(errAlt, errText); scopy(errZAlt, errZeit); backoffAlt = backoff;
+    certLaden();
+    datumHeute();
+    if (lbModus == 3) { fileDelete("/smgw_logbuch_bis.txt"); }
+    lbLeseBis();
+    if (lbBis[0] == 0) {                         // erstes Mal (oder neu): ab dem ersten Tag mit Messwerten
+        fileDelete("/smgw_logbuch.txt");
+        fileDelete("/smgw_logbuch.secret");      // Rohfassung aus dem ersten Test (21.11.) nicht liegen lassen
+        leseErsterTag();
+        if (ersterTag[0] != 0) { scopy(tagLauf, ersterTag); } else { scopy(tagLauf, gestern); }
+    } else {
+        tagPlus(tagLauf, lbBis, 1);
+    }
+    schreibeStatus();
+    sprintf(X, "SMG: Logbuch herunterladen ab %s", tagLauf);
+    addLog(X);
+    int neu = 0; int tage = 0;
+    if (anmeldenSicher() == 1 && lbForm() == 1) {
+        int ok = 1;
+        int ho = fileOpen("/smgw_logbuch.txt", 2);
+        if (ho < 0) { ok = 0; scopy(lbFehler, "SD: Logbuch-Datei nicht beschreibbar"); }
+        while (ok == 1 && strcmp(tagLauf, gestern) <= 0) {
+            if (datumOk(tagLauf) == 0) { ok = 0; scopy(lbFehler, "Datum ungueltig"); break; }
+            int n = lbTag(tagLauf, ho);
+            if (n < 0) { ok = 0; sprintf(lbFehler, "Tag %s nicht gelesen", tagLauf); break; }
+            neu = neu + n; tage = tage + 1;
+            scopy(lbBis, tagLauf); lbSchreibeBis();
+            tagPlus(tagLauf, tagLauf, 1);
+            if (tage % 20 == 0) { schreibeStatus(); }
+        }
+        if (ho >= 0) { fileClose(ho); }
+        if (ok == 1) {                               // heute immer neu
+            int hh = fileOpen("/smgw_logbuch_heute.txt", 1);
+            if (hh >= 0) {
+                int nh = lbTag(heute, hh);
+                fileClose(hh);
+                if (nh < 0) { scopy(lbFehler, "heute nicht gelesen"); } else { neu = neu + nh; }
+            }
+        }
+    } else {
+        scopy(lbFehler, "Anmeldung oder Logbuch-Seite nicht gelungen");
+    }
+    abmelden();
+    trenne();
+    fileDelete("/smgw_lbroh.secret");            // Rohantwort nicht liegen lassen
+    timeStamp(lbZeitL);
+    lbN = neu;
+    sprintf(X, "SMG: Logbuch: %d Tag(e), %d Eintraege, gespeichert bis %s %s", tage, neu, lbBis, lbFehler);
+    addLog(X);
+    busy = 0; lbAktiv = 0;
+    scopy(errText, errAlt); scopy(errZeit, errZAlt); backoff = backoffAlt;
+    schreibeStatus();
+}
+
+// v027: /smgw_zugang2.secret -> s2u, s2p, z2Name (nur aufrufen, solange zn == 1). 1 = vollstaendig
+int leseZugang2() {
+    s2u[0] = 0; s2p[0] = 0; z2Name[0] = 0;
+    if (fileExists("/smgw_zugang2.secret") == 0) { return 0; }
+    int h = fileOpen("/smgw_zugang2.secret", 0);
+    if (h < 0) { return 0; }
+    int n = fileRead(h, B, 400);
+    fileClose(h);
+    if (n <= 0) { B[0] = 0; return 0; }
+    B[n] = 0;
+    strToken(X, B, '\n', 1); strTrim(X); scopy(s2u, X);
+    strToken(X, B, '\n', 2); strTrim(X); scopy(s2p, X);
+    strToken(X, B, '\n', 3); strTrim(X); strSub(z2Name, X, 0, 40);
+    X[0] = 0; B[0] = 0;
+    if (z2Name[0] == 0) { scopy(z2Name, "Zaehler 2"); }
+    if (s2u[0] == 0 || s2p[0] == 0) { return 0; }
+    return 1;
+}
+
+// v027: Stand von Zaehler 2 aus seinen Dateien lesen (smgw2_tage.txt / smgw2_leer.txt); nur bei zn == 1
+void z2Init() {
+    sichern(1);
+    laden(2);
+    leseLetzterTag();
+    leseLeer();
+    sichern(2);
+    laden(1);
+    sprintf(X, "SMG2: Zugang 2 (%s) %d, gespeichert bis '%s'", z2Name, z2Da, s2lt);
+    addLog(X);
+}
+
+// v027: Abrufentscheidung fuer den Zaehler in den Arbeitsvariablen (frueher Rest der TaskLoop).
+// -1 = Wartezeit/kein Zugang (Abruf-Wunsch bleibt), 0 = nichts zu tun, 1 = Sitzung gelaufen
+int zaehlerLauf(int f) {
+    if (tasm_uptime < nextTry) { return -1; }    // Wartezeit nach Fehler / zwischen Nachhol-Sitzungen
+    if (zugangOk == 0) { return -1; }
+    int mitTagen = 0; int mitHeute = 0;
+    int nachMitternacht = (tasm_hour * 60 + tasm_minute >= 20);
+    if (strcmp(letzterTag, gestern) < 0 && (nachMitternacht == 1 || f == 1)) { mitTagen = 1; }
+    int slot = -1;                               // v007: aktueller Takt-Zeitpunkt (Minuten ab Mitternacht)
+    if (takt > 0) {
+        int m = tasm_hour * 60 + tasm_minute;
+        if (m >= versatz) { slot = versatz + ((m - versatz) / takt) * takt; }
+        if (slot >= 0 && (slot != slotMin || strcmp(slotTag, heute) != 0)) { mitHeute = 1; }
+    }
+    if (f == 1) { mitHeute = (takt > 0); if (strcmp(letzterTag, gestern) < 0) { mitTagen = 1; } }
+    if (mitTagen == 0 && mitHeute == 0) { return 0; }
+    int ok = sitzung(mitTagen, mitHeute);
+    if (mitHeute == 1 && slot >= 0) { slotMin = slot; scopy(slotTag, heute); }   // v007: auch bei Fehler (dann greift backoff)
+    if (ok == 0) {
+        nextTry = tasm_uptime + backoff;
+        if (backoff < 86400) { backoff = backoff * 2; }
+        if (backoff > 86400) { backoff = 86400; }
+        schreibeStatus();
+        return 1;
+    }
+    // 1.1.1: frueher hier 10 min Pause zwischen Nachhol-Sitzungen - entfernt, die naechste Sitzung startet sofort
+    schreibeStatus();
+    return 1;
+}
+
+// 1.1.11: Alter der letzten gelungenen FTP-Sicherung pruefen (jede Minute): MQTT-Wert + hoechstens eine Warnzeile am Tag
+void ftpAlterPruefen() {
+    if (tasm_uptime < ftpChkNext) { return; }
+    ftpChkNext = tasm_uptime + 60;
+    if (ftpRef[0] == 0) { ftpOkJs = -1; return; }
+    int alt = tageZwischen(ftpRef, heute);
+    if (alt < 0) { ftpOkJs = -1; return; }
+    if (alt <= 2) { ftpOkJs = 1; return; }
+    ftpOkJs = 0;
+    if (strcmp(ftpWarnTag, heute) != 0) {
+        scopy(ftpWarnTag, heute);
+        if (ftpOkTag[0] != 0) { sprintf(X, "SMG: WARNUNG FTP-Sicherung: letzte gelungene am %s (vor %d Tagen) - %s", ftpOkTag, alt, ftpText); }
+        else { sprintf(X, "SMG: WARNUNG FTP-Sicherung: seit %d Tagen keine gelungene - %s", alt, ftpText); }
+        addLog(X);
+    }
+}
+
+// 1.1.11: Logbuch automatisch, wenn der Stand 7 oder mehr Tage hinter gestern liegt (einmal am Tag ab 01:00 pruefen).
+// Nur wenn es schon einmal heruntergeladen wurde (lbBis gesetzt) und die Anmeldung mit den aktuellen Zugangsdaten
+// schon gelungen ist; laeuft dann wie SMGWLogbuch ohne Zusatz (gleiche Wartezeit-Regeln ueber lbWunsch).
+void lbAutoPruefen() {
+    if (tasm_hour < 1) { return; }
+    if (strcmp(lbAutoTag, heute) == 0) { return; }
+    if (busy == 1 || lbWunsch == 1) { return; }
+    scopy(lbAutoTag, heute);
+    if (lbBis[0] == 0 || zugangOk == 0 || anmeldungOk == 0) { return; }
+    int alt = tageZwischen(lbBis, gestern);
+    if (alt < 7) { return; }
+    sprintf(X, "SMG: Logbuch automatisch - Stand %s liegt %d Tage zurueck", lbBis, alt);
+    addLog(X);
+    lbZus[0] = 0; lbModus = 1; lbWunsch = 1;
+}
+
+void TaskLoop() {
+    delay(1000);
+    if (tasm_net == 0) { return; }
+    if (tasm_uptime < 120) { return; }           // nach dem Start erst Netz + Zeit abwarten
+    if (tasm_year < 2026) { return; }            // Uhrzeit noch nicht gestellt
+    datumHeute();
+    ftpAlterPruefen();                           // 1.1.11
+    // v009: FTP-Sicherung einmal am Tag ab der eingestellten Uhrzeit (v010: ftpUm, Vorgabe 02:00) oder auf Befehl; unabhaengig vom Gateway
+    if (ftpForce == 3) { ftpRestore(); ftpForce = 0; return; }
+    if (ftpForce > 0 || (tasm_hour * 60 + tasm_minute >= ftpUm && strcmp(ftpTag, heute) != 0 && tasm_uptime >= ftpNext)) {
+        ftpSichern();
+        ftpForce = 0;
+        return;
+    }
+    if (tasm_uptime >= zugNext) {                // v011: Zugangsdaten jede Minute neu lesen (ueber die Seite aenderbar)
+        zugNext = tasm_uptime + 60;
+        scopy(zAltU, user); scopy(zAltP, pass); scopy(gwIdAlt, gwId);
+        int z = leseZugang();
+        if (strcmp(zAltU, user) != 0 || strcmp(zAltP, pass) != 0 || strcmp(gwIdAlt, gwId) != 0) { anmeldungOk = 0; }   // v017/v020: neue Zugangsdaten oder ID -> keine Wiederholung bis zur 1. gelungenen Anmeldung
+        if (strcmp(gwIdAlt, gwId) != 0) { schreibeStatus(); }   // v013: neue Identifikationsnummer sofort im Status
+        if (z == 1 && (strcmp(zAltU, user) != 0 || strcmp(zAltP, pass) != 0) && zAltU[0] != 0) {
+            nextTry = 0; backoff = 3600; errText[0] = 0; errZeit[0] = 0;
+            addLog("SMG: neue Zugangsdaten - Wartezeit aufgehoben");
+        }
+        zAltP[0] = 0;
+        if (z != zugangOk) { zugangOk = z; schreibeStatus(); }
+        scopy(zAltU, s2u); scopy(zAltP, s2p);   // v027: Zugang 2 genauso
+        scopy(z2NameAlt, z2Name);                // v028
+        int z2 = leseZugang2();
+        if (strcmp(zAltU, s2u) != 0 || strcmp(zAltP, s2p) != 0) {
+            s2ao = 0;
+            if (z2 == 1 && zAltU[0] != 0) {
+                s2nt = 0; s2bo = 3600; s2er[0] = 0; s2ez[0] = 0;
+                addLog("SMG2: neue Zugangsdaten - Wartezeit aufgehoben");
+            }
+        }
+        zAltP[0] = 0;
+        if (z2 != z2Da) {
+            z2Da = z2; s2zo = z2;
+            if (z2 == 1) { s2nt = 0; s2bo = 3600; s2er[0] = 0; s2ez[0] = 0; s2sm = -1; z2Init(); }
+            schreibeStatus();
+        } else {
+            if (z2 == 1 && strcmp(z2NameAlt, z2Name) != 0) { schreibeStatus(); addLog("SMG2: neue Bezeichnung"); }   // v028
+        }
+    }
+    lbAutoPruefen();                             // 1.1.11
+    if (testWunsch == 1 && tasm_uptime >= nextTry && zugangOk == 1) { testWunsch = 0; testSitzung(); return; }   // v023 (nur Zugang 1)
+    if (lbWunsch == 1 && tasm_uptime >= nextTry && zugangOk == 1) {   // 1.1.5 (nur Zugang 1)
+        lbWunsch = 0;
+        if (lbModus == 2) { logbuchSitzung(); } else { logbuchLauf(); }
+        return;
+    }
+    int r1 = zaehlerLauf(force);                 // v027: Zaehler 1
+    if (r1 >= 0) { force = 0; }
+    if (z2Da == 1) {                             // v027: danach Zaehler 2, nie gleichzeitig
+        if (r1 == 1) { delay(5000); }
+        sichern(1);
+        laden(2);
+        int r2 = zaehlerLauf(force2);
+        sichern(2);
+        laden(1);
+        if (r2 >= 0) { force2 = 0; }
+    } else { force2 = 0; }
+    if (kette == 1) { kette = 0; schreibeStatus(); }
+}
+
+// ── Konsole ─────────────────────────────────────────────────────────────────
+
+void Command(char cmd[]) {
+    char r[300];
+    if (strFind(cmd, "ABRUF") == 0) {
+        force = 1; force2 = 1;                   // v027: beide Zaehler
+        if (tasm_uptime < nextTry) {
+            sprintf(r, "{\"SMGW\":\"Abruf vorgemerkt, Wartezeit nach Fehler noch %d s\"}", nextTry - tasm_uptime);
+        } else { scopy(r, "{\"SMGW\":\"Abruf vorgemerkt\"}"); }
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "TESTTAG") == 0) {          // v023: SMGWTestTag JJJJ-MM-TT
+        strSub(cIn, cmd, 7, 0); strTrim(cIn);
+        if (strlen(cIn) != 10 || cIn[4] != '-' || cIn[7] != '-' || cIn[0] != '2' || cIn[1] != '0') {
+            responseCmnd("{\"SMGWTestTag\":\"Format JJJJ-MM-TT\"}"); return;
+        }
+        if (busy == 1) { responseCmnd("{\"SMGWTestTag\":\"Abruf laeuft - spaeter erneut\"}"); return; }
+        if (anmeldungOk == 0) { responseCmnd("{\"SMGWTestTag\":\"erst nach einem gelungenen Abruf mit den aktuellen Zugangsdaten\"}"); return; }   // v025
+        if (tasm_uptime < nextTry) {
+            sprintf(r, "{\"SMGWTestTag\":\"Wartezeit nach Fehler noch %d s - kein Test\"}", nextTry - tasm_uptime);
+            responseCmnd(r); return;
+        }
+        scopy(testTag, cIn);
+        testWunsch = 1;
+        sprintf(r, "{\"SMGWTestTag\":\"%s vorgemerkt, Ergebnis im Log\"}", testTag);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "LOGBUCH") == 0) {          // 1.1.5: SMGWLogbuch [neu | action=..log..&..]
+        strSub(cIn, cmd, 7, 0); strTrim(cIn);
+        lbModus = 1;
+        if (strcmp(cIn, "neu") == 0 || strcmp(cIn, "NEU") == 0) { lbModus = 3; cIn[0] = 0; }
+        if (cIn[0] != 0) {
+            if (lbZusOk() == 0) {
+                responseCmnd("{\"SMGWLogbuch\":\"ohne Zusatz = herunterladen, neu = alles neu, sonst nur action=...log...&feld=wert\"}"); return;
+            }
+            lbModus = 2;
+        }
+        if (busy == 1) { responseCmnd("{\"SMGWLogbuch\":\"Abruf laeuft - spaeter erneut\"}"); return; }
+        if (anmeldungOk == 0) { responseCmnd("{\"SMGWLogbuch\":\"erst nach einem gelungenen Abruf mit den aktuellen Zugangsdaten\"}"); return; }
+        if (tasm_uptime < nextTry) {
+            sprintf(r, "{\"SMGWLogbuch\":\"Wartezeit nach Fehler noch %d s - nicht gelesen\"}", nextTry - tasm_uptime);
+            responseCmnd(r); return;
+        }
+        scopy(lbZus, cIn);
+        lbWunsch = 1;
+        responseCmnd("{\"SMGWLogbuch\":\"vorgemerkt, Ergebnis im Log\"}");
+        return;
+    }
+    if (strFind(cmd, "FTPZEIT") == 0) {          // v010: SMGWFtpZeit [HH:MM] (vor "FTP", das prueft nur den Anfang)
+        strSub(zIn, cmd, 7, 0); strTrim(zIn);
+        if (zIn[0] != 0) {
+            int z = zeitWert(zIn);
+            if (z < 0) { responseCmnd("{\"SMGWFtpZeit\":\"ungueltig, Format HH:MM\"}"); return; }
+            ftpUm = z;
+            schreibeCfg();
+            schreibeStatus();
+        }
+        sprintf(r, "{\"SMGWFtpZeit\":\"%02d:%02d\"}", ftpUm / 60, ftpUm % 60);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "FTP") == 0) {              // v009: SMGWFtp [alles]
+        strSub(cIn, cmd, 3, 0); strTrim(cIn); strToUpper(cIn);     // v014: eigener Puffer, gross/klein egal
+        ftpForce = 1;
+        if (strFind(cIn, "SYNC") == 0) { ftpForce = 2; }
+        if (strFind(cIn, "RESTORE") == 0) { ftpForce = 3; }
+        ftpNext = 0;
+        if (ftpForce == 2) { responseCmnd("{\"SMGWFtp\":\"Sync vorgemerkt\"}"); }
+        else { if (ftpForce == 3) { responseCmnd("{\"SMGWFtp\":\"Restore vorgemerkt\"}"); }
+               else { responseCmnd("{\"SMGWFtp\":\"Sicherung vorgemerkt\"}"); } }
+        return;
+    }
+    if (strFind(cmd, "HOST") == 0) {             // v011: SMGWHost [IP]
+        strSub(cIn, cmd, 4, 0); strTrim(cIn);
+        if (cIn[0] != 0) {
+            if (ipOk(1) == 0) { responseCmnd("{\"SMGWHost\":\"ungueltig - erwartet a.b.c.d\"}"); return; }
+            if (busy == 1) { responseCmnd("{\"SMGWHost\":\"Abruf laeuft - spaeter erneut\"}"); return; }
+            scopy(gwHost, cIn);
+            anmeldungOk = 0; s1ao = 0; s2ao = 0;   // v020/v027: anderes Gateway -> erst wieder anmelden
+            schreibeCfg();
+            schreibeStatus();
+            addLog("SMG: Gateway-Adresse jetzt %s", gwHost);
+        }
+        sprintf(r, "{\"SMGWHost\":\"%s\"}", gwHost);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "PORT") == 0) {             // v011: SMGWPort [1..65535]
+        strSub(cIn, cmd, 4, 0); strTrim(cIn);
+        if (cIn[0] != 0) {
+            int pt = atoi(cIn);
+            if (pt < 1 || pt > 65535) { responseCmnd("{\"SMGWPort\":\"ungueltig - 1..65535\"}"); return; }
+            if (busy == 1) { responseCmnd("{\"SMGWPort\":\"Abruf laeuft - spaeter erneut\"}"); return; }
+            gwPort = pt;
+            anmeldungOk = 0; s1ao = 0; s2ao = 0;   // v020/v027
+            schreibeCfg();
+            schreibeStatus();
+            addLog("SMG: Gateway-Port jetzt %d", gwPort);
+        }
+        sprintf(r, "{\"SMGWPort\":%d}", gwPort);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "PFAD") == 0) {             // v011: SMGWPfad [/...]
+        strSub(cIn, cmd, 4, 0); strTrim(cIn);
+        if (cIn[0] != 0) {
+            if (pfadOk(1) == 0) { responseCmnd("{\"SMGWPfad\":\"ungueltig - beginnt mit /, nur a-z A-Z 0-9 / . _ - ? = &\"}"); return; }
+            if (busy == 1) { responseCmnd("{\"SMGWPfad\":\"Abruf laeuft - spaeter erneut\"}"); return; }
+            scopy(gwPfad, cIn);
+            anmeldungOk = 0; s1ao = 0; s2ao = 0;   // v020/v027
+            schreibeCfg();
+            schreibeStatus();
+            addLog("SMG: Gateway-Pfad jetzt %s", gwPfad);
+        }
+        sprintf(r, "{\"SMGWPfad\":\"%s\"}", gwPfad);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "VERSATZ") == 0) {          // v007
+        strSub(cIn, cmd, 7, 0); strTrim(cIn);                      // v014: cIn statt X
+        if (cIn[0] != 0) {
+            versatz = atoi(cIn);
+            if (versatz < 0) { versatz = 0; }
+            if (versatz > 14) { versatz = 14; }
+            schreibeCfg();
+            schreibeStatus();
+        }
+        sprintf(r, "{\"SMGWVersatz\":%d}", versatz);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "TAKT") == 0) {
+        strSub(cIn, cmd, 4, 0); strTrim(cIn);                      // v014: cIn statt X
+        if (cIn[0] != 0) {
+            takt = atoi(cIn);
+            if (takt != 0 && takt < 15) { takt = 15; }
+            schreibeCfg();
+            slotMin = -1;                     // v007: aktueller Takt-Zeitpunkt gleich einmal
+            schreibeStatus();
+        }
+        sprintf(r, "{\"SMGWTakt\":%d}", takt);
+        responseCmnd(r);
+        return;
+    }
+    if (strFind(cmd, "DATUM") == 0) {      // Datumsrechnung pruefen, ohne Gateway
+        datumHeute();
+        if (letzterTag[0] == 0) { scopy(tagLauf, startTag); } else { tagPlus(tagLauf, letzterTag, 1); }
+        sprintf(X, "SMG: Datumstest heute '%s' gestern '%s' letzter '%s' naechster '%s' ok=%d", heute, gestern, letzterTag, tagLauf, datumOk(tagLauf));
+        addLog(X);
+        tagPlus(tagLauf, tagLauf, 1);
+        sprintf(X, "SMG: Datumstest +1 '%s' ok=%d, START+31: ", tagLauf, datumOk(tagLauf));
+        scopy(dChk, startTag);
+        for (int i = 0; i < 31; i++) { tagPlus(dChk, dChk, 1); }
+        strcat(X, dChk);
+        addLog(X);
+        responseCmnd("{\"SMGW\":\"Datumstest im Log\"}");
+        return;
+    }
+    if (strFind(cmd, "FREI") == 0) {
+        nextTry = 0; backoff = 3600; s1nt = 0; s1bo = 3600; s2nt = 0; s2bo = 3600;   // v027: beide Zaehler
+        schreibeStatus();
+        responseCmnd("{\"SMGW\":\"Wartezeit aufgehoben\"}");
+        return;
+    }
+    if (zn == 1) { sichern(1); }                 // v027: Zaehler 1 aus seinem Satz (laeuft gerade Zaehler 2, ist der Satz aktuell)
+    sprintf(cR, "{\"SMGW\":{\"Zugang\":%d,\"bis\":\"%s\",\"ok\":\"%s\",", s1zo, s1lt, s1ok);
+    sprintfAppend(cR, "\"Fehler\":\"%s\",\"FehlerZeit\":\"%s\",", s1er, s1ez);
+    int warte = s1nt - tasm_uptime; if (warte < 0) { warte = 0; }
+    sprintfAppend(cR, "\"Warte\":%d,\"Takt\":%d,\"Versatz\":%d,\"FtpZeit\":\"%02d:%02d\",\"aktiv\":%d", warte, takt, versatz, ftpUm / 60, ftpUm % 60, busy);
+    if (z2Da == 1) {
+        if (zn == 2) { sichern(2); }
+        int w2 = s2nt - tasm_uptime; if (w2 < 0) { w2 = 0; }
+        sprintfAppend(cR, ",\"Zaehler2\":{\"Zugang\":%d,\"bis\":\"%s\",\"ok\":\"%s\",\"Fehler\":\"%s\",\"Warte\":%d}", s2zo, s2lt, s2ok, s2er, w2);
+    }
+    strcat(cR, "}}");
+    responseCmnd(cR);
+}
+
+// ── Weboberflaeche: in Slot 1 (slot1-smgwweb), liest /smgw_status.txt ─────────
+
+int main() {
+    letzterTag[0] = 0; okZeit[0] = 0; errText[0] = 0; errZeit[0] = 0; slotTag[0] = 0;
+    fwBoot[0] = 0; fwSvc[0] = 0; fwTag[0] = 0;
+    gCertVon[0] = 0; gCertBis[0] = 0; gCertSnr[0] = 0; gCertFuer4[0] = 0;   // v021
+    ftpTag[0] = 0; ftpZeit[0] = 0; ftpText[0] = 0;
+    ftpOkTag[0] = 0; ftpRef[0] = 0; ftpWarnTag[0] = 0; lbAutoTag[0] = 0;   // 1.1.11
+    fPosLesen(); scopy(ftpRef, ftpOkTag);        // 1.1.11: letzte gelungene Sicherung aus /smgw_ftp.pos
+    lbZeitL[0] = 0; lbFehler[0] = 0; lbZus[0] = 0; fwVL[0] = 0;   // 1.1.5
+    lbLeseBis();                                 // 1.1.5: Stand des Logbuchs fuer den Status
+    scopy(pre, "smgw"); zTag[0] = 0; zn = 1;     // v027
+    s2lt[0] = 0; s2et[0] = 0; s2ok[0] = 0; s2er[0] = 0; s2ez[0] = 0; s2st[0] = 0;
+    ftpUmzug();
+    if (fileExists("/smgw_testtag.html") != 0) { fileDelete("/smgw_testtag.html"); addLog("SMG: alte /smgw_testtag.html geloescht (enthielt die Zaehlerkennung, jetzt /smgw_testtag.secret)"); }   // 1.1.4
+    zugangOk = leseZugang();
+    leseCfg();
+    leseLetzterTag();
+    leseLeer();                                  // v024
+    leseHeuteJson();                             // 1.1.9
+    z2Da = leseZugang2(); s2zo = z2Da;           // v027: Zugang 2
+    z2Init();
+    addCommand("SMGW");
+    if (zugangOk == 0) { addLog("SMG: /smgw_zugang.secret fehlt oder unvollstaendig - kein Abruf"); }
+    sprintf(X, "SMG: SMGW-Leser 1.1.11 startet, gespeichert bis '%s', Takt %d min, Versatz %d min, FTP %02d:%02d", letzterTag, takt, versatz, ftpUm / 60, ftpUm % 60);
+    addLog(X);
+    sprintf(X, "SMG: Gateway https://%s:%d%s", gwHost, gwPort, gwPfad);   // v018: eigene Zeile (Logzeilen max. 127 Zeichen)
+    addLog(X);
+    schreibeStatus();
+    return 0;
+}

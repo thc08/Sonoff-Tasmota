@@ -29,11 +29,31 @@
         // 401 and each asked for the password, so it had to be typed twice. Now only one question is open at a time;
         // a request that gets a 401 first uses a password another request has stored meanwhile.
         var asking = null;
+        // 24.11.2026 (Andreas): after "Cancel" the buttons looked usable but the device answered 401 and nothing
+        // happened. Show a clear banner (own element, independent of the IDE's log) for a few seconds.
+        function notice(msg) {
+            try {
+                var d = document.getElementById('webpwd-note');
+                if (!d) {
+                    d = document.createElement('div');
+                    d.id = 'webpwd-note';
+                    d.setAttribute('role', 'alert');
+                    d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;padding:10px 16px;' +
+                        'background:#f9e2af;color:#11111b;font:14px sans-serif;text-align:center;box-shadow:0 2px 6px rgba(0,0,0,.4)';
+                    (document.body || document.documentElement).appendChild(d);
+                }
+                d.textContent = msg;
+                d.style.display = 'block';
+                clearTimeout(d._t);
+                d._t = setTimeout(function () { d.style.display = 'none'; }, 8000);
+            } catch (e) {}
+        }
         function askPw() {
             if (!asking) {
                 asking = Promise.resolve().then(function () {
                     var p = prompt('Das Gerät hat ein Webpasswort.\nPasswort für Benutzer "admin":');
                     if (p) { try { sessionStorage.setItem(KEY, p); } catch (e) {} }
+                    else { notice('Kein Passwort eingegeben \u2013 Laden und Hochladen sind gesperrt. Beim n\u00e4chsten Versuch wird erneut gefragt.'); }
                     return p;
                 }).finally(function () { asking = null; });
             }
@@ -616,7 +636,7 @@
             </button>
             <div class="wifi-upload-group">
                 <input type="text" id="deviceIp" placeholder="Device IP" value="" class="ip-input" title="Tasmota device IP address">
-                <select id="targetSlot" class="ip-input" style="width:95px;min-width:95px;margin-left:4px" title="Target VM slot (0-5, ESP32)"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option><option value="4">Slot 4</option><option value="5">Slot 5</option></select>
+                <select id="targetSlot" class="ip-input" style="width:95px;min-width:95px;margin-left:4px" title="Target VM slot (0-5, ESP32)"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option><option value="4">Slot 4</option><option value="5">Slot 5</option></select><input id="targetDir" class="ip-input" style="width:80px;min-width:80px;margin-left:4px" placeholder="/ (folder)" title="Folder on the device for the .tcb and its .pvs, e.g. /module. Empty = main folder (ESP32)" spellcheck="false">
                 <button class="btn btn-wifi" onclick="uploadWiFi()" title="Upload .tcb to Tasmota via WiFi">
                     Upload
                 </button>
@@ -897,13 +917,18 @@ int main() {
         // Uebersetzungsziel benutzt: Verschmelzungen oberhalb davon laesst der Compiler weg,
         // ein Syscall oberhalb davon bricht ab. null = kein Geraet erreichbar -> volles ABI.
         let _deviceAbi = null;
+        // 25.11.2026 (Andreas): true when the device answered the status request with 401 (web password,
+        // prompt cancelled): it IS reachable, so the compile output must not say "No device reachable".
+        let _deviceNeedsPw = false;
         async function checkDeviceVersion(ip) {
             ip = (ip || '').trim();
             _verLastIp = ip;
+            _deviceNeedsPw = false;
             if (!ip) { _hideVerWarn(); return; }
             let d;
             try {
                 const r = await fetch(`http://${ip}/tc_api?cmd=status`, { mode: 'cors' });
+                if (r.status === 401) { _deviceNeedsPw = true; _deviceAbi = null; _hideVerWarn(); return; }
                 d = await r.json();
             } catch (e) {
                 _deviceAbi = null;       // nicht erreichbar -> kein Ziel, volles ABI
@@ -1539,6 +1564,10 @@ int main() {
                 // Async because of the HTTP fetch.
                 source = await tcResolveIncludes(source);
 
+                // 06.12.2026 (Thomas, #146): the version check runs only on load / IP change. If it failed
+                // then (device busy, SO128 changed since), ask again now so the build targets the device.
+                if (_deviceAbi === null && getDeviceIp()) { await checkDeviceVersion(getDeviceIp()); }
+
                 // No UI input for -D flags — all defines come from inside the .tc
                 // source via `#define X` directives or the `// @defines:` pragma
                 // (parsed inside preprocess()). Pass an empty initial set.
@@ -1556,7 +1585,11 @@ int main() {
                     appendOutput(`Built for this device (ABI ${_deviceAbi}) - speed fusions above `
                         + `ABI ${_deviceAbi} left out so it runs here. A newer firmware would be faster.`, 'warning');
                 } else if (_deviceAbi === null) {
-                    appendOutput(`No device reachable - built for the newest firmware (ABI ${SYSCALL_ABI}).`);
+                    appendOutput(_deviceNeedsPw
+                        ? `Device requires a password (HTTP 401) - built for the newest firmware (ABI ${SYSCALL_ABI}).`
+                        : (getDeviceIp()
+                            ? `No device reachable at ${getDeviceIp()} - built for the newest firmware (ABI ${SYSCALL_ABI}).`
+                            : `No device address entered - built for the newest firmware (ABI ${SYSCALL_ABI}).`));
                 }
                 appendOutput(`Binary size: ${size} bytes (header: ${lastCompiled.codeOffset} bytes, code: ${lastCompiled.codeSize} bytes)`);
                 appendOutput(`Functions: ${Object.keys(lastCompiled.functions).join(', ')}`);
@@ -1961,7 +1994,8 @@ int main() {
             // long-running devices where heap fragmentation may not have a
             // 64 KB contiguous block.
             const slot = (document.getElementById('targetSlot') || {value:'0'}).value || '0';
-            const url = `http://${ip}/tc_upload?api=1&slot=${slot}&fsz=${lastCompiled.binary.length}`;
+            const dir = ((document.getElementById('targetDir') || {value:''}).value || '').trim();
+            const url = `http://${ip}/tc_upload?api=1&slot=${slot}&fsz=${lastCompiled.binary.length}${dir ? '&dir=' + encodeURIComponent(dir) : ''}`;
             appendOutput(`Uploading ${getTcbFilename()} (${lastCompiled.binary.length} bytes) to ${ip}...`, 'info');
 
             try {
@@ -1988,8 +2022,8 @@ int main() {
                     }
                     // Save IP for next time
                     try { localStorage.setItem('tinyc_device_ip', ip); } catch(e) {}
-                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {}
-                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {}
+                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {} try { localStorage.setItem('tinyc_target_dir', dir); } catch(e) {}
+                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {} try { localStorage.setItem('tinyc_target_dir', dir); } catch(e) {}
                     // Refresh Device Files dropdown so the new/updated .tcb shows up,
                     // and select it so the label reflects what was just uploaded
                     refreshDeviceFiles().then(() => {
@@ -2037,7 +2071,8 @@ int main() {
                 formData.append('file', blob, getTcbFilename());
 
                 const slot = (document.getElementById('targetSlot') || {value:'0'}).value || '0';
-                const uploadResp = await fetch(`http://${ip}/tc_upload?api=1&slot=${slot}&fsz=${lastCompiled.binary.length}`, {
+                const dir = ((document.getElementById('targetDir') || {value:''}).value || '').trim();
+                const uploadResp = await fetch(`http://${ip}/tc_upload?api=1&slot=${slot}&fsz=${lastCompiled.binary.length}${dir ? '&dir=' + encodeURIComponent(dir) : ''}`, {
                     method: 'POST', body: formData, mode: 'cors',
                 });
 
@@ -2067,7 +2102,7 @@ int main() {
 
                 // Save IP
                 try { localStorage.setItem('tinyc_device_ip', ip); } catch(e) {}
-                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {}
+                try { localStorage.setItem('tinyc_target_slot', slot); } catch(e) {} try { localStorage.setItem('tinyc_target_dir', dir); } catch(e) {}
 
                 // Refresh Device Files dropdown so the new/updated .tcb is listed,
                 // and select it so the label matches what just got uploaded + run.
@@ -2092,6 +2127,8 @@ int main() {
                 const sel = document.getElementById('targetSlot');
                 if (sel) sel.value = savedSlot;
             }
+            const savedDir = localStorage.getItem('tinyc_target_dir');
+            if (savedDir !== null) { const d = document.getElementById('targetDir'); if (d) d.value = savedDir; }
         } catch(e) {}
 
         // Restore device IP: served-from-device IP > ?device= param > localStorage
@@ -2100,7 +2137,9 @@ int main() {
             const deviceParam = params.get('device');
             const hostIp = window.location.hostname;
             // Detect if IDE is served from an ESP device (IP address, not localhost/file)
-            const isServedFromDevice = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostIp);
+            // A numeric IP or an mDNS name (smgw.local) over http is the device itself.
+            const isServedFromDevice = window.location.protocol === 'http:' &&
+                (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostIp) || /\.local$/i.test(hostIp));
 
             if (isServedFromDevice) {
                 // IDE loaded from ESP — use the device's own IP. Keep the
@@ -2207,6 +2246,28 @@ int main() {
             document.getElementById('deviceFiles').value = '';
         };
 
+        // Write `content` to /ufs<path> through the raw-socket upload server on port 83. Returns true when the device confirms exactly
+        // `bytes` written, otherwise a short reason string (the caller then falls back to /tc_api?cmd=writefile).
+        async function saveViaUploadPort(ip, path, content, bytes) {
+            const host = String(ip).replace(/^https?:\/\//, '').replace(/[\/:].*$/, '');
+            try {
+                let tok = '';
+                try {
+                    const t = await (await fetch(`http://${ip}/tc_api?cmd=ultok`, { mode: 'cors' })).json();
+                    if (t && t.tok) tok = t.tok;
+                } catch (e) { /* no token (old firmware or login needed) - works only without a web password */ }
+                const url = `http://${host}:83/ufs${path}` + (tok ? `?tok=${encodeURIComponent(tok)}` : '');
+                const resp = await fetch(url, { method: 'POST', body: content, mode: 'cors', headers: { 'Content-Type': 'text/plain' } });
+                const txt = await resp.text().catch(() => '');
+                if (!resp.ok) return `HTTP ${resp.status} ${txt.trim().slice(0, 80)}`;
+                const m = /(\d+)\s*bytes/.exec(txt);
+                if (!m || parseInt(m[1], 10) !== bytes) return `device reports ${m ? m[1] : '?'} bytes, sent ${bytes}`;
+                return true;
+            } catch (e) {
+                return e.message || 'unreachable';
+            }
+        }
+
         window.saveToDevice = async function() {
             const ip = getDeviceIp();
             if (!ip) {
@@ -2224,6 +2285,25 @@ int main() {
 
             try {
                 setStatus('Saving to device...', '');
+                // 26.11.2026 (discussion #145): a big source file (> 6 KB) goes to the upload port 83 first. That server streams the body
+                // to the file in small pieces; /tc_api?cmd=writefile has to hold the whole body as ONE heap block, which a device with
+                // ~50 KB of fragmented heap (ESP32-C3 running SML + chart) cannot allocate. Port 83 missing (old firmware) or refusing
+                // -> fall back to writefile below.
+                const sentBytes = new TextEncoder().encode(content).length;
+                if (sentBytes > 6000) {
+                    const r83 = await saveViaUploadPort(ip, path, content, sentBytes);
+                    if (r83 === true) {
+                        const savedName83 = filename.startsWith('/') ? filename.substring(1) : filename;
+                        currentFileName = savedName83;
+                        isDirty = false;
+                        updateTabName();
+                        setStatus(`Saved ${savedName83} (${sentBytes} bytes) to device`, 'success');
+                        appendOutput(`Saved ${savedName83} to device (${sentBytes} bytes, upload port 83)`, 'success');
+                        refreshDeviceFiles();
+                        return;
+                    }
+                    appendOutput(`Upload port 83 not used (${r83}) - saving the normal way`, '');
+                }
                 const resp = await fetch(`http://${ip}/tc_api?cmd=writefile&path=${encodeURIComponent(path)}`, {
                     method: 'POST', body: content, mode: 'cors',
                     headers: { 'Content-Type': 'text/plain' }
@@ -2235,12 +2315,20 @@ int main() {
                     return;
                 }
                 const data = await resp.json().catch(() => ({}));
+                // 25.11.2026 (discussion #145): `data.size || content.length` showed the editor length when the device had written 0 bytes,
+                // so a lost request body looked like a successful save. Compare the size the device reports with the bytes sent.
+                if (typeof data.size !== 'number' || data.size !== sentBytes) {
+                    const got = (typeof data.size === 'number') ? data.size : 'unknown';
+                    appendOutput(`Save FAILED: sent ${sentBytes} bytes, the device reports ${got}. The file on the device may be incomplete or empty - do not close this editor.`, 'error');
+                    setStatus('Save failed', 'error');
+                    return;
+                }
                 const savedName = filename.startsWith('/') ? filename.substring(1) : filename;
                 currentFileName = savedName;
                 isDirty = false;
                 updateTabName();
-                setStatus(`Saved ${savedName} (${data.size || content.length} bytes) to device`, 'success');
-                appendOutput(`Saved ${savedName} to device (${data.size || content.length} bytes)`, 'success');
+                setStatus(`Saved ${savedName} (${data.size} bytes) to device`, 'success');
+                appendOutput(`Saved ${savedName} to device (${data.size} bytes)`, 'success');
                 // Refresh file list to show new/updated file
                 refreshDeviceFiles();
             } catch (e) {

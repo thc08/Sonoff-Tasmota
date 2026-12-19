@@ -67,6 +67,7 @@ codec settings access
 #include "Audio/es8156/src/es8156.h"
 #include "Audio/es7243e/src/es7243e.h"
 #include "Audio/es8311/src/es8311.h"
+#include "Audio/es8389/src/es8389.h"
 #include "Audio/es7210/src/es7210.h"
 int32_t pW8960_Init();
 #endif
@@ -146,6 +147,7 @@ typedef struct {
   uint8_t tx_ready;
   int8_t audio_pwr_pin;
   uint8_t codec_bus;
+  uint8_t codec_addr;   // I2C address the codec answered on (ES8389: 0x10 / 0x11)
 #ifdef USE_MP3
   MP3_MEM mp3m;
   int16_t *m_outBuff;
@@ -257,6 +259,7 @@ typedef struct {
 #define tx_ready mem->tx_ready
 #define cmd_param mem->cmd_param
 #define codec_bus mem->codec_bus
+#define codec_addr mem->codec_addr
 
 #ifdef USE_PICOTTS
 #define picotts_initialized   mem->picotts_initialized
@@ -283,9 +286,9 @@ typedef struct {
 #define GPIO_BCK 7
 #define GPIO_WS 8
 #define GPIO_DIN 18
-#define GPIO_APWR 49
-#define GPIO_MC 49
-#define GPIO_PDMC 49      // PDM mic clock — referenced in MODULE_DESCRIPTOR10 below
+#define GPIO_APWR 255     // "none": above every chip's pin count (49 is a real pin on the P4 and S31)
+#define GPIO_MC 255
+#define GPIO_PDMC 255     // PDM mic clock — referenced in MODULE_DESCRIPTOR10 below
 #else
 
 #if 1
@@ -293,15 +296,15 @@ typedef struct {
 #define GPIO_DIN 16
 #define GPIO_BCK 10
 #define GPIO_WS 18
-#define GPIO_MC 49
-#define GPIO_PDMC 49
+#define GPIO_MC 255
+#define GPIO_PDMC 255
 #else
 #define GPIO_DOUT 15
 #define GPIO_BCK 17
 #define GPIO_WS 47
 #endif
 
-#define GPIO_APWR 49
+#define GPIO_APWR 255     // "none": above every chip's pin count (49 is a real pin on the P4 and S31)
 
 #endif
 
@@ -309,7 +312,7 @@ typedef struct {
 #ifdef ESP8266
 MODULE_DESCRIPTOR(MODNAME, MODULE_TYPE_DRIVER, I2S_REV, "", 0, "", 0, "", 0, "", 0)
 #else
-MODULE_DESCRIPTOR10(MODNAME, MODULE_TYPE_DRIVER, I2S_REV, "DOUT", GPIO_DOUT, "DIN/PDD", GPIO_DIN, "BCK", GPIO_BCK, "WS", GPIO_WS, "MC", GPIO_MC,"MODE", 0x01000200,"CODEC", 0x01000501,"APWR", GPIO_APWR,"PDC",GPIO_PDMC,"",0)
+MODULE_DESCRIPTOR10(MODNAME, MODULE_TYPE_DRIVER, I2S_REV, "DOUT", GPIO_DOUT, "DIN/PDD", GPIO_DIN, "BCK", GPIO_BCK, "WS", GPIO_WS, "MC", GPIO_MC,"MODE", 0x01000200,"CODEC", 0x01000601,"APWR", GPIO_APWR,"PDC",GPIO_PDMC,"",0)
 #endif
 
 // all functions must be declared MUDULE_PART
@@ -442,6 +445,7 @@ const char S_JSON_FNF[] PROGMEM = "{\"File %s not found\"}";
 const char S_JSON_ILLF[] PROGMEM = "{\"Illegal File format\"}";
 const char S_JSON_BUSY[] PROGMEM = "{\"audio is busy\"}";
 const char S_JSON_STOPSND[] PROGMEM = "{\"audio stopped\"}";
+const char S_REC_FAILED[] PROGMEM = "rec failed (%d): %s";   // -1 config, -2 encoder, -3 file open, -4 memory
 
 // Named PROGMEM strings for the picotts code path. Inline PSTR("…")
 // inside a single command's call chain is unsafe in plugins — the
@@ -715,6 +719,14 @@ int32_t I2SAudio_Init() {
       { uint8_t dac_bus = codec_bus;                       // bus of ES8311 AND of the expander (EXIO4 amplifier), see WsExioPa()
         pes7210_codec_init(&codec_bus);   // non-fatal, like case 4; tries the ES8311 bus first
         codec_bus = dac_bus; }
+      break;
+    case 6:   // ES8389 ADC + DAC (e.g. ESP32-S31 board, codec on I2C @ 0x10/0x11); the amplifier is the APWR pin
+      if (pes8389_codec_init(AUDIO_HAL_MODE_SLAVE, AUDIO_HAL_BIT_LENGTH_16BITS, &codec_bus) < 0) {
+        I2SAudio_Deinit();
+        AddLog(LOG_LEVEL_INFO, GSTR(S_JSON_WMERR));
+        return -2;
+      }
+      pes8389_codec_set_voice_volume(75);
       break;
   }
 #endif
@@ -1492,6 +1504,7 @@ SETREGS
   uint32_t mp3_bytes_total = 0;
   uint32_t fwrite_calls = 0;
   uint32_t zero_reads = 0;
+  bool wr_failed = false;
 
   while (recording & 2) {
       bytes_read = i2s_read_samples_r(&i2sp);
@@ -1513,8 +1526,15 @@ SETREGS
         ucp = (uint8_t*)Shine_encode_buffer_interleaved(shine_ptr, shine_buffer, &written);
         if (written > 0) mp3_bytes_total += written;
         if (!mp3_stream) {
-          fwrite(ucp, 1, written, wf);
-          if (written > 0) fwrite_calls++;
+          if (written > 0) {
+            // a card that is removed or full returns fewer bytes; stop instead of writing on
+            if (fwrite(ucp, 1, written, wf) != (int32_t)written) {
+              AddLog(LOG_LEVEL_INFO, PSTR("I2S recording: write failed after %u bytes, stopping"), mp3_bytes_total);
+              wr_failed = true;
+              break;
+            }
+            fwrite_calls++;
+          }
         } else {
           if (client_connected(mp3_client)) {
             client_write(mp3_client, (const char*)ucp, written);
@@ -1539,7 +1559,9 @@ SETREGS
          loop_n, bytes_read_total, mp3_bytes_total, fwrite_calls, zero_reads, written);
 
   if (!mp3_stream) {
-    fwrite(ucp, 1, written, wf);
+    if (!wr_failed) {
+      fwrite(ucp, 1, written, wf);
+    }
     fclose(wf);
   } else {
     client_write(mp3_client, (const char*)ucp, written);
@@ -1648,9 +1670,12 @@ SETREGS
            tret, recording);
 
   } else {
-    recording = 1;
-    while (recording) {
-      delay(1);
+    // stop request; nothing to wait for when the task already ended on its own (write error)
+    if (recording) {
+      recording = 1;
+      while (recording) {
+        delay(1);
+      }
     }
   }
 
@@ -1712,7 +1737,14 @@ void StartMicRec(void) {
     while (*cp == ' ') {
       cp++;
     }
-    i2s_record_shine(cp, 0);
+    int32_t rerr = i2s_record_shine(cp, 0);
+    if (rerr < 0) {
+      char buf[96];
+      snprintf_P(buf, sizeof(buf), GSTR(S_REC_FAILED), (int)rerr, cp);
+      AddLog(LOG_LEVEL_INFO, PSTR("I2S: %s"), buf);
+      ResponseCmndChar(buf);
+      return;
+    }
     AddLog(LOG_LEVEL_INFO, PSTR("I2S: rec started to file: %s"), cp);
   } else {
     i2s_record_shine(0, 0);
@@ -1960,6 +1992,7 @@ void I2sTaskMP3(void) {
 #include "Audio/es8156/src/p_es8156_c.h"
 #include "Audio/es7243e/src/p_es7243e_c.h"
 #include "Audio/es8311/src/p_es8311_c.h"
+#include "Audio/es8389/src/p_es8389_c.h"
 #include "Audio/es7210/src/p_es7210_c.h"
 #endif
 
@@ -3069,6 +3102,9 @@ void I2SAudio_Deinit() {
     case 5:
       I2cResetActive(ES8311_ADDR, codec_bus);
       I2cResetActive(ES7210_ADDR, codec_bus);
+      break;
+    case 6:
+      I2cResetActive(codec_addr, codec_bus);
       break;
   }
 #endif

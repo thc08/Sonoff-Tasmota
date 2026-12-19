@@ -25,9 +25,12 @@
 
 // Enables serving of static files on /fs/
 // costs 1844 bytes of flash and 40 bytes of RAM
-// probably not useful on esp8266, but useful on esp32
+// ESP32 only (uses the ESP32 WebServer RequestHandler API)
 // You could serve a whole webapp from Tas itself.
 //#define UFILESYS_STATIC_SERVING
+#if defined(ESP8266) && defined(UFILESYS_STATIC_SERVING)
+  #undef UFILESYS_STATIC_SERVING
+#endif
 
 /*********************************************************************************************\
 This driver adds universal file system support for
@@ -109,7 +112,21 @@ FS *dfsp;
 // USB flash drive (FAT) mounted as /usb by xdrv_99_usb_host; nullptr while none is mounted
 FS *usbfsp = nullptr;
 FS *usb2fsp = nullptr;   // second USB drive (card reader next to a stick), mount point /usb2
+FS *usb3fsp = nullptr;   // third USB drive, mount point /usb3 (S31)
 #include "esp_vfs_fat.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+bool UsbS31Present(uint32_t i);      // xdrv_98: drive i is attached (mounted or not)
+void UsbS31Request(uint32_t i);      // xdrv_98: mount drive i (one USB drive at a time)
+#endif
+// drive n (0..2 = /usb, /usb2, /usb3) is mounted or, on the S31, at least attached
+static bool UfsUsbAvail(uint32_t n) {
+  if ((0 == n) ? usbfsp : ((1 == n) ? usb2fsp : usb3fsp)) { return true; }
+#if CONFIG_IDF_TARGET_ESP32S31
+  return UsbS31Present(n);
+#else
+  return false;
+#endif
+}
 #endif  // USE_USB_HOST_MSC
 
 char ufs_path[UFS_FILENAME_SIZE];
@@ -256,10 +273,12 @@ static void UfsExpanderInit(void) {
     Wire.beginTransmission(addr);
     if (0 == Wire.endTransmission(true)) { ufs_ex_wire = &Wire; found = true; }
   }
+#if defined(SOC_I2C_NUM) && (SOC_I2C_NUM > 1)         // Wire1 only exists with a second I2C controller (not on the C3 / C6)
   if (!found && TasmotaGlobal.i2c_enabled[1]) {
     Wire1.beginTransmission(addr);
     if (0 == Wire1.endTransmission(true)) { ufs_ex_wire = &Wire1; found = true; }
   }
+#endif  // SOC_I2C_NUM > 1
   if (!found) { return; }                              // no expander at that address
   AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_UFS "Expander 0x%02X found on I2C bus %d"), addr, (ufs_ex_wire == &Wire) ? 1 : 2);
   uint8_t mask = dir & 0x7F;                           // compare only the output pins (bit 7 is an input here)
@@ -282,7 +301,10 @@ static void UfsExpanderInit(void) {
 }
 #endif  // ESP32
 
+bool sdcard_init = false;
+
 void UfsCheckSDCardInit(void) {
+  if (sdcard_init) { return; }
 #ifdef ESP32
   UfsExpanderInit();         // start state of an I/O expander (file /expander.cfg) FIRST: the card select can be a pin on it and must be high
 #endif
@@ -308,12 +330,9 @@ void UfsCheckSDCardInit(void) {
     if (SD.begin(cs)) {
 #endif // ESP8266
 #ifdef ESP32
-    if (1 == spi_bus) {
-      SPI_HSPI.begin(Pin(GPIO_SPI_CLK, spi_bus), Pin(GPIO_SPI_MISO, spi_bus), Pin(GPIO_SPI_MOSI, spi_bus), -1);
-    } else {
-      SPI.begin(Pin(GPIO_SPI_CLK), Pin(GPIO_SPI_MISO), Pin(GPIO_SPI_MOSI), -1);
-    }
-    if (SD.begin(cs, (1 == spi_bus) ? SPI_HSPI : SPI, 4000000, "/sd", UFS_SD_MAX_OPEN_FILES)) {
+    SPIClass &bus = (1 == spi_bus) ? SPI_HSPI : SPI;
+    bus.begin(Pin(GPIO_SPI_CLK, spi_bus), Pin(GPIO_SPI_MISO, spi_bus), Pin(GPIO_SPI_MOSI, spi_bus), -1);
+    if (SD.begin(cs, bus, 4000000, "/sd", UFS_SD_MAX_OPEN_FILES)) {
 #endif // ESP32
 #ifdef ESP8266
       ufsp = &SDFS;
@@ -334,6 +353,7 @@ void UfsCheckSDCardInit(void) {
 #ifdef ESP32
       AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_UFS "SDCard mounted (SPI bus%d) with %d kB free"), spi_bus +1, UfsInfo(1, 0));
 #endif // ESP32
+      sdcard_init = true;
     } else {
       // SPI SD mount failed — was previously silent (only the SDMMC branch logged).
       // cardType discriminates: 0 = no SPI response (reseat/contacts/CS/wiring or a
@@ -345,6 +365,7 @@ void UfsCheckSDCardInit(void) {
 #endif
     }
   }
+
 #if defined(ESP32) && defined(SOC_SDMMC_HOST_SUPPORTED)     // ESP32 and SDMMC supported (not Esp32C3)
   // check if SDIO is configured
   else if (PinUsed(GPIO_SDIO_CLK) && PinUsed(GPIO_SDIO_CMD) && PinUsed(GPIO_SDIO_D0)) {
@@ -376,6 +397,7 @@ void UfsCheckSDCardInit(void) {
       if (ffsp) {ufs_dir = 1;}
       // make sd card the global filesystem
       AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_UFS "SDCard mounted (SDIO %i-bit) with %d kB free"), bit_4_mode ? 4 : 1, UfsInfo(1, 0));
+      sdcard_init = true;
     } else {
       AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_UFS "SDCard SDIO mount failed (%i-bit clk=%i cmd=%i d0=%i)"), bit_4_mode ? 4 : 1, sdio_clk, sdio_cmd, sdio_d0);
     }
@@ -395,6 +417,11 @@ uint32_t UfsInfo(uint32_t sel, uint32_t type) {
   if (3 == type) {                                          // 3 = second USB drive (/usb2)
     uint64_t total = 0, freeb = 0;
     if (usb2fsp && (ESP_OK == esp_vfs_fat_info("/usb2", &total, &freeb))) { result = sel ? freeb : total; }
+    return result / 1024;
+  }
+  if (4 == type) {                                          // 4 = third USB drive (/usb3)
+    uint64_t total = 0, freeb = 0;
+    if (usb3fsp && (ESP_OK == esp_vfs_fat_info("/usb3", &total, &freeb))) { result = sel ? freeb : total; }
     return result / 1024;
   }
 #endif  // USE_USB_HOST_MSC
@@ -482,7 +509,7 @@ uint32_t UfsInfo(uint32_t sel, uint32_t type) {
 
 // which file system the file manager shows: 0 = the active one (SD), 1 = flash, 2 = USB flash drive
 uint32_t UfsDirInfoType(void) {
-  return (ufs_dir == 4) ? 3 : ((ufs_dir == 3) ? 2 : ((ufs_dir == 2) ? 1 : 0));
+  return (ufs_dir == 5) ? 4 : ((ufs_dir == 4) ? 3 : ((ufs_dir == 3) ? 2 : ((ufs_dir == 2) ? 1 : 0)));
 }
 
 uint32_t UfsSize(void) {
@@ -668,6 +695,16 @@ bool TfsRenameFile(const char *fname1, const char *fname2) {
 #define FILE_LOG_COUNT 16                // Number of log files (max 16 as four bits are reserved for index)
 #define FILE_LOG_NAME  "/log%02d"        // Log file name
 
+// Log goes to the SD card when one is mounted, otherwise to the flash (as now)
+FS *FileLogFs(void) {
+  return (UFS_TSDC == ufs_type) ? ufsp : ffsp;
+}
+
+// Free space of exactly that file system (UfsInfo type 0 = ufsp, 1 = ffsp)
+uint32_t FileLogFree(void) { 
+  return UfsInfo(1, (FileLogFs() == ufsp) ? 0 : 1);
+}
+
 void FileLoggingAsync(bool refresh) {
   static uint32_t index = 1;             // Rotating log buffer entry pointer
 
@@ -681,9 +718,9 @@ void FileLoggingAsync(bool refresh) {
   uint32_t log_file_idx = Settings->mbflag2.log_file_idx;       // 0..15
   for (uint32_t retry = 0; retry <= 1; retry++) {
     snprintf_P(fname, sizeof(fname), PSTR(FILE_LOG_NAME), log_file_idx +1);  // /log01
-    file = ffsp->open(fname, "a");       // Append to existing log file
+    file = FileLogFs()->open(fname, "a");  // Append to existing log file
     if (!file) { 
-      file = ffsp->open(fname, "w");     // Make new log file
+      file = FileLogFs()->open(fname, "w");  // Make new log file
       if (!file) { 
         Settings->filelog_level = 0;     // [FileLog] disable
         AddLog(LOG_LEVEL_INFO, PSTR("FLG: Logging disabled. Save failed"));
@@ -691,7 +728,7 @@ void FileLoggingAsync(bool refresh) {
       }
     }
 
-    bool fs_full = (UfsFree() < FILE_LOG_FREE);
+    bool fs_full = (FileLogFree() < FILE_LOG_FREE);
     if (!fs_full && (file.size() < (FILE_LOG_SIZE * 1000))) { break; }
 
     file.close();
@@ -723,12 +760,12 @@ void FileLoggingAsync(bool refresh) {
       uint32_t idx = log_file_idx;       // Next log file index
       do {                               // Need free space around FILE_LOG_SIZE so find oldest log file(s) and remove it
         snprintf_P(fname, sizeof(fname), PSTR(FILE_LOG_NAME), idx +1);
-        if (ffsp->remove(fname)) {       // Remove oldest (non-)sequential log file(s)
+        if (FileLogFs()->remove(fname)) {  // Remove oldest (non-)sequential log file(s)
           AddLog(LOG_LEVEL_DEBUG_MORE, PSTR("FLG: Delete file %s"), fname +1);  // Skip leading slash
         }
         idx++;
         if (idx >= FILE_LOG_COUNT) { idx = 0; }
-      } while ((UfsFree() < FILE_LOG_FREE) && (idx != last_log_file_idx));
+      } while ((FileLogFree() < FILE_LOG_FREE) && (idx != last_log_file_idx));
     }
   }
 
@@ -757,7 +794,7 @@ void FileLoggingDelete(void) {
   char fname[14];
   for (uint32_t idx = 0; idx < FILE_LOG_COUNT; idx++) {
     snprintf_P(fname, sizeof(fname), PSTR(FILE_LOG_NAME), idx +1);
-    ffsp->remove(fname);                 // Remove all log file(s)
+    FileLogFs()->remove(fname);          // Remove all log file(s)
   }
   Settings->mbflag2.log_file_idx = 0;
   AddLog(LOG_LEVEL_INFO, PSTR("FLG: Log files deleted"));
@@ -1159,6 +1196,7 @@ void UFSRename(void) {
 #ifdef USE_USB_HOST_MSC
       else if (!strncmp_P(ro, PSTR("/usb/"), 5) && !strncmp_P(rn, PSTR("/usb/"), 5))   { rfs = usbfsp; ro += 4; rn += 4; }
       else if (!strncmp_P(ro, PSTR("/usb2/"), 6) && !strncmp_P(rn, PSTR("/usb2/"), 6)) { rfs = usb2fsp; ro += 5; rn += 5; }
+      else if (!strncmp_P(ro, PSTR("/usb3/"), 6) && !strncmp_P(rn, PSTR("/usb3/"), 6)) { rfs = usb3fsp; ro += 5; rn += 5; }
 #endif  // USE_USB_HOST_MSC
       if (rfs) {
         result = rfs->rename(ro, rn);
@@ -1189,6 +1227,7 @@ void UFSMkdir(void) {
 #ifdef USE_USB_HOST_MSC
     else if (!strncmp_P(p, PSTR("/usb/"), 5))  { fsp = usbfsp; p += 4; }
     else if (!strncmp_P(p, PSTR("/usb2/"), 6)) { fsp = usb2fsp; p += 5; }
+    else if (!strncmp_P(p, PSTR("/usb3/"), 6)) { fsp = usb3fsp; p += 5; }
 #endif  // USE_USB_HOST_MSC
     bool result = false;
     if (fsp) {
@@ -1284,29 +1323,80 @@ void UFSList(void) {
 * by default, it also enables cors on the webserver - this allows you to have 
 * a website external to TAS which can access the files, else the browser refuses.
 */
-#include "detail/RequestHandlersImpl.h"
+#include "detail/mimetable.h"
 
 //#define SERVING_DEBUG
 
-// class to allow us to request auth when required.
-// StaticRequestHandler is in the above header
-class StaticRequestHandlerAuth : public StaticRequestHandler {
+// Static file handler that requests auth when required.
+// Derives from RequestHandler: including "detail/RequestHandlersImpl.h" (for StaticRequestHandler)
+// a second time gives multiple definitions of RequestHandler::addMiddleware() and others at link time.
+class StaticRequestHandlerAuth : public RequestHandler {
 public:
-    StaticRequestHandlerAuth(FS& fs, const char* path, const char* uri, const char* cache_header, bool requireAuth):
-      StaticRequestHandler(fs, path, uri, cache_header)
+    StaticRequestHandlerAuth(FS& fs, const char* path, const char* uri, bool requireAuth):
+      _fs(fs), _uri(uri), _path(path), _requireAuth(requireAuth)
     {
-      _requireAuth = requireAuth;
+      File f = fs.open(path);
+      _isFile = (f && (!f.isDirectory()));
+      _baseUriLength = _uri.length();
     }
 
+    bool canHandle(HTTPMethod requestMethod, const String& requestUri) override {
+      if (requestMethod != HTTP_GET) { return false; }
+      if ((_isFile && requestUri != _uri) || !requestUri.startsWith(_uri)) { return false; }
+      return true;
+    }
+
+    bool canHandle(WebServer& server, HTTPMethod requestMethod, const String& requestUri) override {
+      (void)server;
+      return canHandle(requestMethod, requestUri);
+    }
+
+    // True if path contains a "." or ".." segment (slash-delimited)
+    static bool containsDotSegment(const String& path) {
+      int start = 0;
+      int len = path.length();
+      while (start <= len) {
+        int slash = path.indexOf('/', start);
+        int end = (slash < 0) ? len : slash;
+        int seg = end - start;
+        if ((1 == seg || 2 == seg) && ('.' == path[start]) && ((1 == seg) || ('.' == path[start + 1]))) { return true; }
+        if (slash < 0) { break; }
+        start = slash + 1;
+      }
+      return false;
+    }
+
+    static String getContentType(const String& path) {
+      char buff[sizeof(mime::mimeTable[0].mimeType)];
+      // Check all entries but last one for match, return if found
+      for (size_t i = 0; i < mime::maxType - 1; i++) {
+        strcpy_P(buff, mime::mimeTable[i].endsWith);
+        if (path.endsWith(buff)) {
+          strcpy_P(buff, mime::mimeTable[i].mimeType);
+          return String(buff);
+        }
+      }
+      // Fall-through and just return default type
+      strcpy_P(buff, mime::mimeTable[mime::maxType - 1].mimeType);
+      return String(buff);
+    }
+
+    FS& _fs;
+    String _uri;
+    String _path;
+    size_t _baseUriLength;
+    bool _isFile;
     bool _requireAuth;
+
 
     // we replace the handle method, 
     // and look for authentication only if we would serve the file.
     // if we check earlier, then we will reject as unauth even though a later
     // handler may be public, and so fail to serve public files.
-    bool handle(WebServer& server, HTTPMethod requestMethod, String requestUri) override {
-        if (!canHandle(requestMethod, requestUri))
+    bool handle(WebServer& server, HTTPMethod requestMethod, const String& uri) override {
+        if (!canHandle(server, requestMethod, uri))
             return false;
+        String requestUri(uri);
 
         //log_v("StaticRequestHandler::handle: request=%s _uri=%s\r\n", requestUri.c_str(), _uri.c_str());
 #ifdef SERVING_DEBUG
@@ -1321,7 +1411,13 @@ public:
               requestUri += "index.htm";
 
             // Append whatever follows this URI in request to get the file path.
-            path += requestUri.substring(_baseUriLength);
+            // Reject "." and ".." segments (also percent-encoded) so the request can't escape the served folder
+            String relative = requestUri.substring(_baseUriLength);
+            if (containsDotSegment(relative) || containsDotSegment(WebServer::urlDecode(relative))) {
+              AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_UFS "reject path %s"), requestUri.c_str());
+              return false;
+            }
+            path += relative;
         }
 #ifdef SERVING_DEBUG
         AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_UFS "::handle: path=%s, isFile=%d"), path.c_str(), _isFile);
@@ -1330,10 +1426,10 @@ public:
 
         // look for gz file, only if the original specified path is not a gz.  So part only works to send gzip via content encoding when a non compressed is asked for
         // if you point the the path to gzip you will serve the gzip as content type "application/x-gzip", not text or javascript etc...
-        if (!path.endsWith(FPSTR(mimeTable[gz].endsWith)) && !_fs.exists(path))  {
-            String pathWithGz = path + FPSTR(mimeTable[gz].endsWith);
+        if (!path.endsWith(FPSTR(mime::mimeTable[mime::gz].endsWith)) && !_fs.exists(path))  {
+            String pathWithGz = path + FPSTR(mime::mimeTable[mime::gz].endsWith);
             if(_fs.exists(pathWithGz))
-                path += FPSTR(mimeTable[gz].endsWith);
+                path += FPSTR(mime::mimeTable[mime::gz].endsWith);
         }
 
         File f = _fs.open(path, "r");
@@ -1348,12 +1444,9 @@ public:
 #ifdef SERVING_DEBUG
           AddLog(LOG_LEVEL_ERROR, PSTR(D_LOG_UFS "serv of %s denied"), requestUri.c_str());
 #endif          
-          server.requestAuthentication();
+          Webserver->requestAuthentication();   // TasmotaWebServer Basic auth, avoids linking Digest auth
           return true;
         }
-
-        if (_cache_header.length() != 0)
-            server.sendHeader("Cache-Control", _cache_header);
 
 #ifdef SERVING_DEBUG
         AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_UFS "::handler sending"));
@@ -1369,12 +1462,11 @@ public:
         uint32_t cnt = 0;
         while (f.available()) {
           bread = f.read(buff, sizeof(buff));
-          cnt += bread;
 #ifdef SERVING_DEBUG
           //AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_UFS "::handler sending %d/%d"), cnt, flen);
 #endif          
-          uint32_t bw = download_Client.write((const char*)buff, bread);
-          if (!bw) { break; }
+          if (!WSClientWrite(download_Client, buff, bread)) { break; }
+          cnt += bread;
           yield();
         }
 #ifdef SERVING_DEBUG
@@ -1408,9 +1500,9 @@ void UFSServe(void) {
       if (Webserver) { // fail if no Webserver yet.
         StaticRequestHandlerAuth *staticHandler;
         if (noauth && *noauth == '1'){
-          staticHandler = new StaticRequestHandlerAuth(*ffsp, fpath, url, (char *)nullptr, false);
+          staticHandler = new StaticRequestHandlerAuth(*ffsp, fpath, url, false);
         } else {
-          staticHandler = new StaticRequestHandlerAuth(*ffsp, fpath, url, (char *)nullptr, true);
+          staticHandler = new StaticRequestHandlerAuth(*ffsp, fpath, url, true);
         }
         if (staticHandler) {
           //Webserver->serveStatic(url, *ffsp, fpath);
@@ -1494,8 +1586,10 @@ const char UFS_FORM_FILE_UPG[] PROGMEM =
   "<br><button type='submit' onclick='return tcuf(this)'>" D_UPLOAD "</button></form>"
   "<script>function tcuf(b){var fo=b.form,f=fo['ufsu'].files[0];if(!f)return false;"
   "eb('f1').style.display='none';eb('but6').style.display='none';eb('f2').style.display='block';"
-  "if(f.size>%d){var d=(location.search.match(/dir=(\\d+)/)||[])[1]||'1';"
-  "var p=(d=='2'?'/ffs/':'/')+f.name;"
+  "if(f.size>%d){var d=(location.search.match(/dir=(\\d+)/)||[])[1]||'%d';"
+  // 10.12.2026: the prefix follows the view: 2 flash, 3 USB, 4 USB2, else the active file system. Before, only flash had one, so a
+  // big upload made in the USB view was written to the SD card / flash instead of the stick. The page's own dir is the default.
+  "var p=(d=='2'?'/ffs/':(d=='3'?'/usb/':(d=='4'?'/usb2/':(d=='5'?'/usb3/':'/'))))+f.name;"
   "eb('f2').innerHTML='uploading '+(f.size>>10)+' kB via :83 ...';"
   // 16.11.2026 (Andreas): with a web password set, port 83 wants the upload token (TinyC /tc_api?cmd=ultok, needs the login)
   "fetch('/tc_api?cmd=ultok').then(r=>r.json()).catch(()=>({})).then(j=>"
@@ -1595,7 +1689,7 @@ void HandleUploadUFSDone(void) {
 #endif
   if (!HttpCheckPriviledgedAccess()) { return; }
 
-  HTTPUpload& upload = Webserver->upload();
+  Web.upload_file_type = UPL_NONE;
 
   AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_HTTP D_UPLOAD_DONE));
 
@@ -1642,9 +1736,28 @@ void UfsDirectory(void) {
   }
 
 #ifdef USE_USB_HOST_MSC
-  if (ufs_dir == 3 && !usbfsp) { ufs_dir = 2; }              // the stick was pulled
-  if (ufs_dir == 4 && !usb2fsp) { ufs_dir = 2; }
+  if (ufs_dir >= 3 && ufs_dir <= 5) {
+    uint32_t n = ufs_dir - 3;
+    FS *mp = (0 == n) ? usbfsp : ((1 == n) ? usb2fsp : usb3fsp);
+    if (!mp) {
+#if CONFIG_IDF_TARGET_ESP32S31
+      if (UsbS31Present(n)) {                                // attached, not mounted: mount it (another USB drive is unmounted), reload in 3 s
+        UsbS31Request(n);
+        WSContentStart_P(PSTR(D_MANAGE_FILE_SYSTEM));
+        WSContentSend_P(PSTR("setTimeout(function(){location.reload();},3000);"));   // WSContentStart_P leaves us inside the head <script>: plain JS, no tags
+        WSContentSendStyle();
+        WSContentSend_P(PSTR("<div style='text-align:center'><p>USB %d ...</p></div>"), n + 1);
+        WSContentSpaceButton(BUTTON_MANAGEMENT);
+        WSContentStop();
+        return;
+      }
+#endif
+      ufs_dir = 2;                                           // the drive was pulled
+    }
+  }
 #endif  // USE_USB_HOST_MSC
+
+  if ((ufs_dir == 1 || ufs_dir == 2) && (ufsp == ffsp)) { ufs_dir = 0; }   // one file system only: "SD" and "Flash" are the same thing
 
   if (ufs_dir == 1) {
     dfsp = ufsp;
@@ -1653,6 +1766,8 @@ void UfsDirectory(void) {
     dfsp = usbfsp;
   } else if (ufs_dir == 4) {
     dfsp = usb2fsp;
+  } else if (ufs_dir == 5) {
+    dfsp = usb3fsp;
 #endif  // USE_USB_HOST_MSC
   } else {
     if (ffsp) {
@@ -1698,34 +1813,41 @@ void UfsDirectory(void) {
   dtostrfd((float)UfsInfo(1, UfsDirInfoType()) / 1000, 3, fs);
   WSContentSend_PD(UFS_FORM_FILE_UPGc, WebColor(COL_TEXT), ts, fs);
 
-  if (ufs_dir && (ufs_dir != 3) && (ufs_dir != 4)) {
-    WSContentSend_P(UFS_FORM_FILE_UPGc1, (ufs_dir == 1)?2:1, (ufs_dir == 1)?PSTR("SDCard"):PSTR("FlashFS"));
-  }
+  WSContentSend_P(UFS_FORM_FILE_UPGc2);
+
+  // 13.12.2026: source switch = all available file systems side by side, the active one highlighted (was: one link to "the other"
+  // one plus bracketed names). Flash is shown even when it is the only one, the row only when there is a choice (>= 2 sources).
+  // ufs_dir: 0/2 flash (0 = default without SD card), 1 SD card, 3 USB, 4 USB2.
+  {
+    struct { uint8_t id; const char *name; } src[5];
+    uint32_t n = 0;
+    uint32_t cur = (0 == ufs_dir) ? 2 : ufs_dir;
+    src[n].id = 2; src[n++].name = PSTR("FlashFS");
+    if (ufsp && ffsp && (ufsp != ffsp)) { src[n].id = 1; src[n++].name = PSTR("SDCard"); }
 #ifdef USE_USB_HOST_MSC
-  if (usbfsp || usb2fsp) {                                    // links between the file systems while a USB drive is mounted
-    if (ufs_dir >= 3) {
-      WSContentSend_P(UFS_FORM_FILE_UPGc1, 2, PSTR("FlashFS"));
-      if (ufsp != ffsp) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 1, PSTR("SDCard")); }
-      if (usbfsp && usb2fsp) {
-        if (ufs_dir == 3) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 4, PSTR("USB2")); WSContentSend_P(PSTR(" &nbsp;&nbsp;[USB]")); }
-        else              { WSContentSend_P(UFS_FORM_FILE_UPGc1, 3, PSTR("USB")); WSContentSend_P(PSTR(" &nbsp;&nbsp;[USB2]")); }
-      } else {
-        WSContentSend_P(PSTR(" &nbsp;&nbsp;[%s]"), (ufs_dir == 3) ? PSTR("USB") : PSTR("USB2"));
+    if (UfsUsbAvail(0)) { src[n].id = 3; src[n++].name = PSTR("USB"); }
+    if (UfsUsbAvail(1)) { src[n].id = 4; src[n++].name = PSTR("USB2"); }
+    if (UfsUsbAvail(2)) { src[n].id = 5; src[n++].name = PSTR("USB3"); }
+#endif  // USE_USB_HOST_MSC
+    if (n > 1) {
+      WSContentSend_P(PSTR("<div style='display:flex;gap:4px;margin:6px 0;'>"));
+      for (uint32_t i = 0; i < n; i++) {
+        bool act = (src[i].id == cur);
+        WSContentSend_P(PSTR("<a href='/ufsd?dir=%d' style='flex:1;text-align:center;text-decoration:none;padding:6px 2px;"
+                             "border-radius:4px;border:1px solid #%06x;background:#%06x;color:#%06x;%s'>%s</a>"),
+                        src[i].id, WebColor(COL_BUTTON), act ? WebColor(COL_BUTTON) : WebColor(COL_FORM),
+                        act ? WebColor(COL_BUTTON_TEXT) : WebColor(COL_TEXT), act ? PSTR("font-weight:bold;") : PSTR(""), src[i].name);
       }
-    } else {
-      if (usbfsp)  { WSContentSend_P(UFS_FORM_FILE_UPGc1, 3, PSTR("USB")); }
-      if (usb2fsp) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 4, PSTR("USB2")); }
+      WSContentSend_P(PSTR("</div>"));
     }
   }
-#endif  // USE_USB_HOST_MSC
-  WSContentSend_P(UFS_FORM_FILE_UPGc2);
 
 #ifdef USE_TINYC
   // Inject the upload-redirect threshold live: core-count base, floored to 64 KB
   // when free heap is tight (< 96 KB) so a heap-crowded device is protected too.
   uint32_t tc_redir = TC_UFSU_REDIR_BASE;
   if (ESP.getFreeHeap() < 96 * 1024 && tc_redir > 65536) { tc_redir = 65536; }
-  WSContentSend_P(UFS_FORM_FILE_UPG, (unsigned)tc_redir);
+  WSContentSend_P(UFS_FORM_FILE_UPG, (unsigned)tc_redir, (int)ufs_dir);
 #else
   WSContentSend_P(UFS_FORM_FILE_UPG);
 #endif
@@ -1964,8 +2086,7 @@ uint8_t UfsDownloadFile(char *file) {
   uint32_t cnt = 0;
   while (download_file.available()) {
     bread = download_file.read(buff, sizeof(buff));
-    uint32_t bw = download_Client.write((const char*)buff, bread);
-    if (!bw) { break; }
+    if (!WSClientWrite(download_Client, buff, bread)) { break; }
     cnt++;
     if (cnt > 7) {
       cnt = 0;
@@ -2047,8 +2168,7 @@ void download_task(void *path) {
     uint32_t bread;
     while (download_file.available()) {
       bread = download_file.read(buff, DOWNLOAD_SIZE);
-      uint32_t bw = download_Client.write((const char*)buff, bread);
-      if (!bw) { break; }
+      if (!WSClientWrite(download_Client, buff, bread)) { break; }
     }
     free(buff);
   }
@@ -2124,14 +2244,18 @@ bool UfsUploadFileWrite(uint8_t *upload_buf, size_t current_size) {
 void UfsUploadFileClose(void) {
 #ifdef ESP32
   // A large LittleFS close()/flush blocks the single-core loop for several seconds with the
-  // flash cache disabled. Tasmota subscribes loop() to the 5 s Task-WDT (enableLoopWDT() in
-  // tasmota.ino) and feeds it via delay()/yield(); a 7 s+ flush that calls neither would trip
-  // it. Suspend the loop-WDT only across the blocking close(), then restore Tasmota's default.
+  // flash cache disabled. With USE_ESP32_WDT Tasmota subscribes loop() to the 5 s Task-WDT
+  // (enableLoopWDT() in tasmota.ino) and feeds it via delay()/yield(); a 7 s+ flush that calls
+  // neither would trip it. Suspend the loop-WDT only across the blocking close(), then restore it.
+  // ⚠️ Only with USE_ESP32_WDT: without it the loop-WDT is off and delay() does not feed it, so an
+  // unconditional enableLoopWDT() here switched on a 5 s panic WDT that nothing fed (Andreas, 06.12.2026).
   // OsWatch (120 s, timer-driven) still backstops a genuine infinite hang.
+#ifdef USE_ESP32_WDT
   if (ufs_upload_big) { disableLoopWDT(); }
 #endif
+#endif
   ufs_upload_file.close();
-#ifdef ESP32
+#if defined(ESP32) && defined(USE_ESP32_WDT)
   if (ufs_upload_big) { feedLoopWDT(); enableLoopWDT(); }
 #endif
 #ifdef USE_TINYC

@@ -69,10 +69,76 @@ bool tc_current_is_spawn_worker();
 // implementing protocols that need symmetric crypto (Local Tuya, MQTT-TLS
 // fingerprinting, encrypted SML decoders, custom signed REST APIs, etc.).
 #ifdef ESP32
+#if __has_include(<mbedtls/aes.h>)
+// mbedTLS 2.x / 3.x (IDF <= 5.5): the classic API
 #include <mbedtls/aes.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>     // base64Enc() syscall (request signing, e.g. Bluelink stamp)
+static inline int tc_crypto_aes_ecb(const uint8_t *key, int enc, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_ecb(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_aes_cbc(const uint8_t *key, int enc, size_t len, uint8_t *iv, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_cbc(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, len, iv, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_sha256(const uint8_t *in, size_t len, uint8_t *out) { return mbedtls_sha256(in, len, out, 0); }
+static inline int tc_crypto_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *in, size_t len, uint8_t *out) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  return mbedtls_md_hmac(info, key, klen, in, len, out);
+}
+static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+  if (!info) return -1;                  // MD5 not compiled into mbedtls
+  return mbedtls_md(info, in, len, out);
+}
+#else
+// mbedTLS 4.x (IDF 6.x, e.g. ESP32-S31): the classic md/aes/sha256 headers moved to mbedtls/private/ and the generic
+// md API (mbedtls_md_hmac, mbedtls_md) is gone -> AES and SHA-256 keep the private API, HMAC and MD5 go through PSA.
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#include <mbedtls/private/aes.h>
+#include <mbedtls/private/sha256.h>
+#include <mbedtls/base64.h>
+#include <psa/crypto.h>
+static inline int tc_crypto_aes_ecb(const uint8_t *key, int enc, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_ecb(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_aes_cbc(const uint8_t *key, int enc, size_t len, uint8_t *iv, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_cbc(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, len, iv, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_sha256(const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init(); size_t n = 0;
+  return psa_hash_compute(PSA_ALG_SHA_256, in, len, out, 32, &n) == PSA_SUCCESS ? 0 : -1;
+}
+static inline int tc_crypto_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init();
+  static const uint8_t zero = 0;        // PSA refuses an empty key; HMAC pads the key with zeros, so one zero byte == empty key
+  psa_key_attributes_t at = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&at, PSA_KEY_TYPE_HMAC); psa_set_key_usage_flags(&at, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&at, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  psa_key_id_t id = 0;
+  if (psa_import_key(&at, klen ? key : &zero, klen ? klen : 1, &id) != PSA_SUCCESS) return -1;
+  size_t n = 0;
+  psa_status_t st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256), in, len, out, 32, &n);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS ? 0 : -1;
+}
+static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init(); size_t n = 0;
+  return psa_hash_compute(PSA_ALG_MD5, in, len, out, 16, &n) == PSA_SUCCESS ? 0 : -1;
+}
+#endif
 // LwIP socket-option constants for tcpKeepalive() syscall (TCP_KEEPIDLE,
 // TCP_KEEPINTVL, TCP_KEEPCNT, SO_KEEPALIVE). lwip/sockets.h pulls in
 // setsockopt and the IPPROTO_*/SOL_SOCKET/SO_*/TCP_* macros transitively.
@@ -92,7 +158,7 @@ bool tc_current_is_spawn_worker();
 // preset macros TWAI_TIMING_CONFIG_*, twai_general_config_t, and the
 // twai_driver_install/_start/_stop/_receive/_transmit/_read_alerts API.
 // Gated on SOC_TWAI_SUPPORTED so non-CAN ESP32 variants compile clean.
-#if SOC_TWAI_SUPPORTED
+#if SOC_TWAI_SUPPORTED && !defined(CONFIG_IDF_TARGET_ESP32S31)   // S31: legacy twai_* not linked in the arduino libs
 #include "driver/twai.h"
 #endif
 #include "driver/rmt_tx.h"        // DMX512 TX via RMT (no UART consumed)
@@ -194,12 +260,14 @@ extern FS *ufsp;
 #ifdef USE_USB_HOST_MSC
 extern FS *usbfsp;   // USB flash drive mounted by xdrv_99_usb_host, nullptr while none is mounted
 extern FS *usb2fsp;  // second USB drive (/usb2), nullptr while none is mounted
+extern FS *usb3fsp;  // third USB drive (/usb3, ESP32-S31 behind a hub)
 #endif
 // Resolve filesystem from path prefix (like Scripter's script_file_path):
 //   /ffs/xxx  → flash (ffsp), strip prefix
 //   /sdfs/xxx → SD card (ufsp), strip prefix
 //   /usb/xxx  → USB flash drive (usbfsp), strip prefix (nullptr when no stick is mounted)
 //   /usb2/xxx → second USB drive (usb2fsp), strip prefix
+//   /usb3/xxx → third USB drive (usb3fsp), strip prefix
 //   default   → ufsp (SD preferred), ensure leading /
 static FS *tc_file_path(char *path) {
 #ifdef USE_USB_HOST_MSC
@@ -210,6 +278,10 @@ static FS *tc_file_path(char *path) {
   if (!strncmp_P(path, PSTR("/usb2/"), 6)) {
     memmove(path, path + 5, strlen(path) - 4);
     return usb2fsp;
+  }
+  if (!strncmp_P(path, PSTR("/usb3/"), 6)) {
+    memmove(path, path + 5, strlen(path) - 4);
+    return usb3fsp;
   }
 #endif
   if (!strncmp_P(path, PSTR("/ffs/"), 5)) {
@@ -386,13 +458,13 @@ extern uint16_t tc_vm_stack_bytes;
 #include "xdrv_124_tinyc_espnow.h"   // ESP-NOW (USE_TINYC_ESPNOW): espnowBegin/Key/Peer/Send/Available/Recv/Rssi/End
 #include "xdrv_124_tinyc_pcnt.h"     // hardware pulse counter with glitch filter (USE_TINYC_PCNT, ESP32 PCNT): pcntBegin/Read/Clear/End
 
-#define TC_SYSCALL_ABI     35    // V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
+#define TC_SYSCALL_ABI     36    // V36: bleAdvRaw/bleAdvBusy (581-582). V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
 extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y, -1/-2=raw (SYS_TOUCH_GET); declared even on no-touch builds (call is guarded)
 // When bumping TC_RELEASE or TC_SYSCALL_ABI, add the entry to tasmota/tinyc/CHANGELOG.md
 // (and to its ABI table) -- the release text is taken from there. Keep these comments short.
 // The IDE banner takes TC_RELEASE automatically (idesrc/bundle.py fills
 // __TC_RELEASE__ in index.html) -- rebundle the IDE after a bump.
-#define TC_RELEASE         "1.6.80"     // release notes: tasmota/tinyc/CHANGELOG.md
+#define TC_RELEASE         "1.6.89"     // release notes: tasmota/tinyc/CHANGELOG.md
 
 // Default malloc() PSRAM limit on every PSRAM build (TinyCPsram). The framework
 // bakes CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL = 4096 into its heap: every malloc()
@@ -456,6 +528,23 @@ extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y
   #define TC_MEMCPY(dst, src, len) tc_memcpy_flash(dst, src, len)
 #else
   #define TC_MEMCPY(dst, src, len) memcpy(dst, src, len)
+#endif
+
+// TC_XTCB: programs stored in the plugin flash (module type xtcb) run straight from there.
+// ESP32: the loader maps the partition a second time as DATA, byte reads are fine.
+// ESP8266: the program sits in the iROM cache window, where only aligned 32-bit loads work
+// (a byte load is Exception 3), so it is only allowed together with USE_TINYC_FLASH_EXEC.
+#if defined(USE_BINPLUGINS) && (defined(ESP32) || (defined(ESP8266) && defined(USE_TINYC_FLASH_EXEC)))
+  #define TC_XTCB
+#endif
+// Largest program that may run from the plugin flash. On ESP8266 the RAM limit TC_MAX_PROGRAM
+// does not apply there (the body costs no RAM); 64 KB keeps pc and jump targets 16-bit.
+#ifndef TC_MAX_FLASH_PROGRAM
+  #if defined(ESP8266) && defined(USE_TINYC_FLASH_EXEC)
+    #define TC_MAX_FLASH_PROGRAM 65536
+  #else
+    #define TC_MAX_FLASH_PROGRAM TC_MAX_PROGRAM
+  #endif
 #endif
 
 // Callback support — covers all 14 TcCallbackId well-known callbacks plus
@@ -1490,6 +1579,8 @@ enum TcSyscall {
   SYS_PCNT_READ        = 578, // (unit)                        -> int           32 bit count
   SYS_PCNT_CLEAR       = 579, // (unit)                        -> int 1 ok / 0  count := 0
   SYS_PCNT_END         = 580, // (unit)                        -> int 1 ok / 0  stop and release the unit and its pins
+  SYS_BLE_ADV_RAW      = 581, // (addr6_ref, data_ref, len, ms) -> int 1     send ADV_NONCONN_IND from a random address for ms (0 = stop)
+  SYS_BLE_ADV_BUSY     = 582, // ()                            -> int 1 while the last bleAdvRaw is still on air
   SYS_WEB_REPO_PULLDOWN = 280, // (gref, label_c, json_url_c, index_key_c, dest_path_c) -> void — Scripter smlpd()-style remote JSON directory picker
   SYS_SML_APPLY_PINS    = 281, // (path_c, rx, tx, smlf) -> int — idempotent SML descriptor pin substitution (%0?rxpin%/%0?txpin%/%0?smlf%, leading 0 optional). Inserts "; <template>" comment line above each active line on first call; rebuilds active line from template on subsequent calls. Values are substituted verbatim (e.g. tx=-1 becomes the literal "-1" which SML accepts as "no tx pin"); the original placeholder text is preserved only in the template comment. Returns # subs done, 0 = no change, -1 = err.
   SYS_SML_SCRIPTER_LOAD = 282, // (path_c) -> int — extract >F/>S sections from descriptor, compile to bytecode, run on EverySecond/Every100ms ticks. Subset: lnv0..lnv9, +=/-=/*=//=/=, +-*/% < <= > >= == !=, switch/case/ends, if/endif, sml(m,0,baud), sml(m,1,"HEX"). Returns # sections compiled (0..2), -1 = err.
@@ -1919,6 +2010,7 @@ struct TcSlot {
   TcVM     vm;
   uint8_t *program;
   uint32_t program_size;
+  bool     program_in_flash;      // program points into the plugin partition (xtcb): read-only, NEVER freed
   bool     loaded;
   bool     torn_down;             // set true when TinyCStopVM finishes a teardown; makes a
                                   // redundant 2nd stop (the double-stop on a reload) a no-op,
@@ -2026,6 +2118,8 @@ struct TINYC {
   uint32_t instr_per_tick;
   bool     autorun;
   bool     show_info;             // show TinyC status rows on main web page
+  bool     to_flash;              // uploads go to the plugin flash (xtcb) instead of the file system (TinyCFlash, /tinyc.cfg _toflash); default off
+  bool     upload_to_flash;       // this upload: target chosen by the setting or by ?flash=0|1
   uint16_t psram_limit;           // malloc() PSRAM limit (TinyCPsram); TC_PSRAM_DEFAULT unless /tinyc.cfg says otherwise, 0 = framework default
   // Upload state (one upload at a time, shared)
   bool     upload_active;           // true during upload — pauses VM callbacks
@@ -2128,11 +2222,11 @@ struct TINYC {
   char     deferred_cmd[256];
   volatile bool deferred_pending;
   uint32_t deferred_since;         // millis() when queued — starvation-timeout fallback (see TC_DEFER_MAX_WAIT_MS)
+#ifndef TC_DLPORT
+#define TC_DLPORT 82               // also needed on ESP8266 (tc_ide_referer_ok)
+#endif
 #ifdef ESP32
   // Port 82 download server — background task for large file serving
-#ifndef TC_DLPORT
-#define TC_DLPORT 82
-#endif
   ESP8266WebServer *dl_server;       // download server on port TC_DLPORT
   volatile bool     dl_busy;         // download task is running
 #endif
@@ -2189,20 +2283,23 @@ static const char *tc_log_prefix(TcVM *vm, char *out, size_t osz) {
   if (!tc_log_name) return out;
   TcSlot *s = tc_slot_of_vm(vm);
   if (!s || !s->program || s->program_size < 44) return out;
+  // The program may live in the plugin flash (xtcb): read it through TC_READ_BYTE / TC_MEMCPY only.
   const uint8_t *p = s->program;
-  if ((((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) != TC_MAGIC) return out;
-  uint16_t hsize = (p[20] << 8) | p[21];
+  #define PB(i) ((uint32_t)TC_READ_BYTE(&p[i]))
+  if (((PB(0) << 24) | (PB(1) << 16) | (PB(2) << 8) | PB(3)) != TC_MAGIC) return out;
+  uint16_t hsize = (PB(20) << 8) | PB(21);
   if (hsize <= 40 || hsize > s->program_size) return out;
   for (uint16_t i = 40; i + 2 <= hsize; ) {
-    uint8_t tag = p[i], len = p[i + 1];
+    uint8_t tag = PB(i), len = PB(i + 1);
     if (i + 2 + len > hsize) break;
     if (tag == 1 && len > 0) {
       size_t n = (len < osz - 4) ? len : osz - 4;            // room for "[", "] " and the NUL
-      out[0] = '['; memcpy(out + 1, p + i + 2, n); out[1 + n] = ']'; out[2 + n] = ' '; out[3 + n] = 0;
+      out[0] = '['; TC_MEMCPY(out + 1, p + i + 2, n); out[1 + n] = ']'; out[2 + n] = ' '; out[3 + n] = 0;
       break;
     }
     i += 2 + len;
   }
+  #undef PB
   return out;
 }
 
@@ -2324,6 +2421,22 @@ static void *tc_serial_owner[TC_MAX_SERIAL_PORTS] = {};          // the TcSlot t
 // abgelehnt, solange irgendein Port offen ist.
 static int16_t tc_serial_pins[TC_MAX_SERIAL_PORTS][2] = {{-1,-1},{-1,-1},{-1,-1}};
 
+#ifdef ESP32
+// pinMode(pin, 256 + flags): sets the electrical flags of the PAD and nothing else. The pin keeps whatever drives it (a UART TX, a PWM channel, a GPIO),
+// so this is the way to make a serial TX an OPEN-DRAIN output (1-wire servo bus, half-duplex UART with RX and TX tied together and one pull-up).
+// The value is the complete set: 256 = all three off, bit0 (1) = open drain, bit1 (2) = pull-up, bit2 (4) = pull-down.
+// Do NOT use pinMode(pin, OUTPUT_OPEN_DRAIN) (0x13) for this: the Arduino core re-claims the pin as a plain GPIO and detaches the UART.
+#include "soc/gpio_struct.h"
+#include "hal/gpio_ll.h"
+static void tc_pin_pad(int pin, int flags) {
+  if (pin < 0 || pin >= SOC_GPIO_PIN_COUNT) { return; }
+  if (flags & 1) { gpio_ll_od_enable(&GPIO, pin); } else { gpio_ll_od_disable(&GPIO, pin); }
+  if (flags & 2) { gpio_ll_pullup_en(&GPIO, pin); } else { gpio_ll_pullup_dis(&GPIO, pin); }
+  if (flags & 4) { gpio_ll_pulldown_en(&GPIO, pin); } else { gpio_ll_pulldown_dis(&GPIO, pin); }
+  AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: pad %d: open-drain %d pull-up %d pull-down %d"), pin, flags & 1, (flags >> 1) & 1, (flags >> 2) & 1);
+}
+#endif
+
 // Image store for dspLoadImage / dspPushImageRect (watchface backgrounds etc.)
 // Slots from imgCreate() additionally carry a RendererCanvas so that all
 // dsp* primitives can be temporarily retargeted to the slot's pixel buffer
@@ -2391,13 +2504,20 @@ static void tc_free_all_frames(TcVM *vm);
 static void tc_frame_cache_drain(TcVM *vm);
 
 // Helper: free a slot (caller must stop VM and free program first)
+// Release the program of a slot: heap copies are freed, a program that lives in plugin flash is only forgotten.
+static inline void tc_program_free(TcSlot *s) {
+  if (s->program && !s->program_in_flash) { free(s->program); }
+  s->program = nullptr;
+  s->program_in_flash = false;
+}
+
 static void tc_slot_free(TcSlot *s) {
   if (!s) return;
   // Frame locals and their reuse cache — the slot is going away, so anything
   // still parked has to go back to the heap or it is lost with the struct.
   tc_free_all_frames(&s->vm);
   tc_frame_cache_drain(&s->vm);
-  if (s->program) { free(s->program); s->program = nullptr; }
+  tc_program_free(s);
   if (s->vm.stack) { free(s->vm.stack); s->vm.stack = nullptr; s->vm.stack_size = 0; }
   if (s->vm.globals) { free(s->vm.globals); s->vm.globals = nullptr; s->vm.globals_size = 0; }
   if (s->vm.constants) { free(s->vm.constants); s->vm.constants = nullptr; s->vm.const_capacity = 0; }
@@ -3392,6 +3512,10 @@ static err_t tc_pcb_census_run(struct tcpip_api_call_data *c) {
   return ERR_OK;
 }
 static void tc_pcb_census(uint8_t *active, uint8_t *tw) {
+  *active = 0; *tw = 0;
+  // With WiFi switched off (Wifi 0) and no Ethernet, no netif was ever started and lwIP's tcpip thread does not exist: tcpip_api_call() then
+  // posts to a NULL mailbox (sys_mbox_post, LoadProhibited, EXCVADDR 0) and the device resets about 7 s after every boot (17.12.2026, S3 test board).
+  if (TasmotaGlobal.global_state.network_down) return;
   struct tc_pcb_census_t s;
   tcpip_api_call(tc_pcb_census_run, &s.ncall);
   *active = s.active; *tw = s.tw;
@@ -5381,6 +5505,10 @@ static void tc_serial_close(int h) {
     }
     delete tc_serial_ports[h];
     tc_serial_ports[h] = nullptr;
+#ifdef ESP32
+    // a script may have made the TX pad open-drain with pinMode(tx, 257): give the pin back as it was
+    if (tc_serial_pins[h][1] >= 0) { tc_pin_pad(tc_serial_pins[h][1], 0); }
+#endif
     tc_serial_pins[h][0] = -1;
     tc_serial_pins[h][1] = -1;
     AddLog(LOG_LEVEL_INFO, PSTR("TCC: serial port %d closed"), h);
@@ -7421,6 +7549,8 @@ int  tc_ble_spp_available(void);                         // queued notify bytes
 int  tc_ble_spp_read(uint8_t *out, int max);             // drain the ring
 int  tc_ble_spp_write(const char *chruuid, const uint8_t *buf, int len);  // write, keep the link up
 void tc_ble_spp_close(void);
+int  tc_ble_adv_raw(const uint8_t *addr_msb, const uint8_t *data, int len, int ms);  // raw ADV_NONCONN_IND
+int  tc_ble_adv_busy(void);
 int  tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max);  // one-shot: list services+chars
 // GATT server (peripheral) bridge — defined in xdrv_79_tinyc_ble_glue.ino. NimBLE server build +
 // notify run on the main task (tc_ble_srv_loop); these only set request flags / copy buffers.
@@ -7692,6 +7822,21 @@ static inline uint16_t tc_widget_id(int32_t gref) {
   return gidx;
 }
 
+// Slot of a widget by the VM that is executing the syscall (20.11.2026). tc_current_slot above is ONE global pointer that every
+// slot's VM task sets and clears: while the main page renders slot 1's WebCall in loopTask, a busy TaskLoop of slot 0 (a camera
+// script) overwrites it with slot 0 or nullptr, the id loses its slot bits, and the page's buttons and sliders then write into
+// slot 0's variables (seen on .97: arm script in slot 1 could not be switched on, its sliders did not stay). The VM pointer of
+// the running syscall cannot be changed by another task, so it is used first; tc_current_slot stays as the fallback.
+static inline uint16_t tc_widget_id(const TcVM *vm, int32_t gref) {
+  uint16_t gidx = (uint16_t)(((uint32_t)gref) & 0x0FFF);
+  if (Tinyc && vm) {
+    for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
+      if (Tinyc->slots[i] && (const TcVM *)&Tinyc->slots[i]->vm == vm) { return ((uint16_t)i << 12) | gidx; }
+    }
+  }
+  return tc_widget_id(gref);
+}
+
 // ESP8266: tc_syscall is a 10k-line switch where ~57 cases carry a char[256]/[128]
 // scratch buffer. GCC can't coalesce them (their addresses escape to sprintf/AddLog),
 // so the frame balloons to ~3.1 KB — and on the 4 KB cont stack that leaves ~300 B,
@@ -7744,6 +7889,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_PIN_MODE:
       b = TC_POP(vm); a = TC_POP(vm);
       TC_CHECK_PIN(vm, a);
+#ifdef ESP32
+      if (b >= 256) { tc_pin_pad(a, b); break; }   // pad flags only, the pin keeps its function (UART, PWM, ...)
+#endif
       pinMode(a, b);
       AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: pinMode(%d, %d)"), a, b);
       break;
@@ -7991,9 +8139,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t found = vm->ow_bus->search(addr);
       if (found) {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: owSearch found fam=0x%02X"), addr[0]);
-        for (int i = 0; i < 8; i++) {
-          buf_ptr[i] = (int32_t)addr[i];
-        }
+        tc_ref_put_bytes(vm, a, addr, 8);   // byte[]-aware, clamped to the buffer (was unchecked)
       } else {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: owSearch done (no more)"));
       }
@@ -9022,10 +9168,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         if (id == SYS_USB_READ) {
           uint16_t got = TcUsbPull(tmp, (uint16_t)teil);
           if (!got) { break; }                        // nichts mehr da — NICHT warten
-          for (uint16_t i = 0; i < got; i++) { buf[gesamt + i] = (int32_t)tmp[i]; }
+          for (uint16_t i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), gesamt + i, (int32_t)tmp[i]); }
           gesamt += got;
         } else {
-          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(buf[gesamt + i] & 0xFF); }
+          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), gesamt + i) & 0xFF); }
           if (TcUsbWrite(tmp, (uint16_t)teil) < 0) { gesamt = -1; break; }
           gesamt += teil;
         }
@@ -9104,10 +9250,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         if (id == SYS_SPP_READ) {
           uint16_t got = TcSppPull(tmp, (uint16_t)teil);
           if (!got) { break; }                       // nothing left -- do NOT wait
-          for (uint16_t i = 0; i < got; i++) { buf[gesamt + i] = (int32_t)tmp[i]; }
+          for (uint16_t i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), gesamt + i, (int32_t)tmp[i]); }
           gesamt += got;
         } else {
-          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(buf[gesamt + i] & 0xFF); }
+          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), gesamt + i) & 0xFF); }
           if (TcSppWrite(tmp, (uint16_t)teil) < 0) { gesamt = -1; break; }
           gesamt += teil;
         }
@@ -9434,19 +9580,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       free(fbuf);
 
       // Write timestamps to output buffers
-      int32_t *dst_min = tc_resolve_ref(vm, min_ref);
-      int32_t min_max = tc_ref_maxlen(vm, min_ref);
-      int32_t len = strlen(first_ts);
-      if (len >= min_max) len = min_max - 1;
-      for (int i = 0; i < len; i++) dst_min[i] = (int32_t)(uint8_t)first_ts[i];
-      dst_min[len] = 0;
+      tc_cstr_to_ref(vm, min_ref, first_ts);   // byte[]-aware and null-safe
 
-      int32_t *dst_max = tc_resolve_ref(vm, max_ref);
-      int32_t max_max = tc_ref_maxlen(vm, max_ref);
-      len = strlen(last_ts);
-      if (len >= max_max) len = max_max - 1;
-      for (int i = 0; i < len; i++) dst_max[i] = (int32_t)(uint8_t)last_ts[i];
-      dst_max[len] = 0;
+      tc_cstr_to_ref(vm, max_ref, last_ts);
 
       TC_PUSH(vm, rows);
 #else
@@ -10790,13 +10926,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           if (Tinyc->udp_port_open) {
             String ip = Tinyc->udp_port.remoteIP().toString();
             int32_t *buf = tc_resolve_ref(vm, buf_ref);
-            int32_t maxLen = tc_ref_maxlen(vm, buf_ref);
             if (buf) {
-              int n = ip.length();
-              if (n > maxLen - 1) n = maxLen - 1;
-              for (int i = 0; i < n; i++) buf[i] = (int32_t)(uint8_t)ip[i];
-              buf[n] = 0;
-              result = n;
+              result = tc_cstr_to_ref(vm, buf_ref, ip.c_str());   // byte[]-aware (Andreas 14.12.2026)
             }
           }
           TC_PUSH(vm, result);
@@ -11208,14 +11339,13 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (arr && maxLen > 0) {
         char tmpbuf[TC_RESPONSE_MAX];
         int32_t cap = TC_RESPONSE_MAX - 1;
-        int32_t n = (maxLen < cap) ? maxLen : cap;
-        int32_t i;
-        for (i = 0; i < n && arr[i]; i++) { tmpbuf[i] = (char)(arr[i] & 0xFF); }
-        tmpbuf[i] = '\0';
+        // byte[]-aware (Andreas 14.12.2026): the old loop stepped in int32 slots and so
+        // printed only every 4th char of a packed byte[]. tc_ref_to_cstr reads either kind.
+        int32_t i = tc_ref_to_cstr(vm, a, tmpbuf, TC_RESPONSE_MAX);
         // Don't fail silently: if we stopped because the cap was hit
         // (not a NUL), the JSON is truncated → Tasmota shows empty {}.
         // Same anti-pattern as the 1.6.6 shareSet* cap log.
-        if (i == cap && arr[i]) {
+        if (i == cap && i < maxLen && tc_chr_get(arr, tc_ref_is_bytes(a), i)) {
           AddLog(LOG_LEVEL_INFO,
                  PSTR("TCC: responseCmnd output truncated at %d chars "
                       "(raise TC_RESPONSE_MAX in user_config_override.h)"),
@@ -11258,7 +11388,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_UBUF(tmpbuf, 256);
         bool err = I2cReadBuffer0((uint8_t)a, tmpbuf, (uint16_t)len, (uint8_t)bus);
         if (!err) {  // I2cReadBuffer0 returns 0=OK, 1=Error
-          for (int32_t i = 0; i < len; i++) { arr[i] = (int32_t)tmpbuf[i]; }
+          tc_ref_put_bytes(vm, buf_ref, tmpbuf, len);   // byte[] packs, int32 expands (as i2cReadBuf)
           TC_PUSH(vm, 1);
         } else {
           TC_PUSH(vm, 0);
@@ -11634,6 +11764,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!arr || len <= 0) { TC_PUSH(vm, 0); break; }
       if (len > maxLen) len = maxLen;
       if (mode < 1 || mode > 4) mode = 1;
+      // byte[]-aware (Andreas 14.12.2026): one element is one byte. 16/24-bit values do not
+      // fit a byte[], so those modes are refused instead of silently cutting the result.
+      const bool arr_ib = tc_ref_is_bytes(buf_ref);
+      if (arr_ib && (mode == 2 || mode == 3)) { TC_PUSH(vm, 0); break; }
 
       // Resolve CS pin (1-based index, 0 = no CS)
       int8_t cs_pin = -1;
@@ -11652,7 +11786,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         spi->spip->beginTransaction(spi->settings);
         for (int32_t cnt = 0; cnt < len; cnt++) {
           uint32_t out = 0;
-          uint32_t val = (uint32_t)arr[cnt];
+          uint32_t val = (uint32_t)tc_chr_get(arr, arr_ib, cnt);
           if (mode == 1) {
             out = spi->spip->transfer((uint8_t)val);
           } else if (mode == 2) {
@@ -11667,14 +11801,14 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
             out = spi->spip->transfer((uint8_t)val);
             if (cs_pin >= 0) digitalWrite(cs_pin, HIGH);
           }
-          arr[cnt] = (int32_t)out;
+          tc_chr_put(arr, arr_ib, cnt, (int32_t)out);
         }
         spi->spip->endTransaction();
       } else if (spi->sclk >= 0) {
         // ── Bitbang SPI transfer ──
         for (int32_t cnt = 0; cnt < len; cnt++) {
           uint32_t out = 0;
-          uint32_t val = (uint32_t)arr[cnt];
+          uint32_t val = (uint32_t)tc_chr_get(arr, arr_ib, cnt);
           int nbits;
           if (mode == 4) {
             nbits = 8;
@@ -11695,7 +11829,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
             }
             bit >>= 1;
           }
-          arr[cnt] = (int32_t)out;
+          tc_chr_put(arr, arr_ib, cnt, (int32_t)out);
           if (mode == 4 && cs_pin >= 0) {
             digitalWrite(cs_pin, HIGH);
           }
@@ -13084,7 +13218,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_BUTTON: {
       int32_t ci = TC_POP(vm);   // label const idx
       int32_t gref = TC_POP(vm); // variable ref
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, ci);
@@ -13111,7 +13245,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_TOGGLE: {
       int32_t ci = TC_POP(vm);   // label const idx
       int32_t gref = TC_POP(vm); // variable ref
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, ci);
@@ -13143,7 +13277,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t vmax = TC_POP(vm);
       int32_t vmin = TC_POP(vm);
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, ci);
@@ -13158,13 +13292,13 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     // ── Dynamic-HTML enablers: var index + runtime-label widgets ──
     case SYS_VAR_IDX: {            // varIdx(var) -> slot-encoded widget id (for hand-built tcbtn/seva HTML)
       int32_t gref = TC_POP(vm);
-      TC_PUSH(vm, (int32_t)tc_widget_id(gref));
+      TC_PUSH(vm, (int32_t)tc_widget_id(vm, gref));
       break;
     }
     case SYS_WEB_BUTTON_V: {       // webButtonV(var, labelbuf) — like webButton, runtime label
       int32_t lref = TC_POP(vm);   // label ref (runtime char[])
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       char label[80];
@@ -13190,7 +13324,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t vmax = TC_POP(vm);
       int32_t vmin = TC_POP(vm);
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       char label[64];
@@ -13222,7 +13356,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_CHECKBOX: {
       int32_t ci = TC_POP(vm);
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, ci);
@@ -13253,7 +13387,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t ci = TC_POP(vm);      // label const idx
       int32_t maxlen = TC_POP(vm);  // max char length
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       TC_BUF(tbuf, 128);
       tc_ref_to_cstr(vm, gref, tbuf, sizeof(tbuf));
       const char *label = tc_get_const_str(vm, ci);
@@ -13271,7 +13405,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t vmax = TC_POP(vm);
       int32_t vmin = TC_POP(vm);
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, ci);
@@ -13288,7 +13422,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t oi = TC_POP(vm);   // options const idx ("opt1|opt2|opt3" or "@getfreepins")
       int32_t li = TC_POP(vm);   // label const idx
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label = tc_get_const_str(vm, li);
@@ -13507,7 +13641,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t ji   = TC_POP(vm);   // json_url const idx
       int32_t li   = TC_POP(vm);   // label const idx
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;
       const char *label    = tc_get_const_str(vm, li);
@@ -13583,7 +13717,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_RADIO: {
       int32_t ci = TC_POP(vm);   // options const idx ("opt1|opt2|opt3")
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;  // 0-based selected index
       const char *opts = tc_get_const_str(vm, ci);
@@ -13608,7 +13742,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_TIME: {
       int32_t ci = TC_POP(vm);
       int32_t gref = TC_POP(vm);
-      uint16_t idx = tc_widget_id(gref);
+      uint16_t idx = tc_widget_id(vm, gref);
       int32_t *p = tc_resolve_ref(vm, gref);
       int32_t val = p ? *p : 0;  // HHMM format
       const char *label = tc_get_const_str(vm, ci);
@@ -17617,6 +17751,16 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_PUSH(vm, -3);
         break;
       }
+      // byte[]-aware (Andreas 14.12.2026): in a packed byte[] the capacity is counted in
+      // BYTES and one byte is one element. The reply is clamped to the buffer (it never
+      // was, not even for char[]) and a request longer than its buffer is refused.
+      const bool resp_ib = tc_ref_is_bytes(resp_ref);
+      const bool req_ib  = tc_ref_is_bytes(req_ref);
+      { int32_t rcap = tc_ref_maxlen(vm, resp_ref); if (resp_max > rcap) resp_max = rcap; }
+      if (resp_max <= 0 || (req_len > 0 && req_len > tc_ref_maxlen(vm, req_ref))) {
+        TC_PUSH(vm, -3);
+        break;
+      }
 
       // Marshal req char[] (1 byte per int32 slot) into a contiguous
       // wire buffer; small writes go on the stack, larger ones (>256 B
@@ -17631,7 +17775,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           break;
         }
         for (int32_t i = 0; i < req_len; i++) {
-          write_buf[i] = (uint8_t)(req_base[i] & 0xFF);
+          write_buf[i] = (uint8_t)(tc_chr_get(req_base, req_ib, i) & 0xFF);
         }
         size_t wrote = _oc->write(write_buf, (size_t)req_len);
         if (write_buf != stack_buf) free(write_buf);
@@ -17666,7 +17810,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           int to_read = (avail < resp_max) ? avail : resp_max;
           for (int i = 0; i < to_read; i++) {
             int b = _oc->read();
-            resp_base[i] = (b < 0) ? 0 : (int32_t)(b & 0xFF);
+            tc_chr_put(resp_base, resp_ib, i, (b < 0) ? 0 : (int32_t)(b & 0xFF));
           }
           result = to_read;
           break;
@@ -17720,7 +17864,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       }
       // Validate the locked spike signature.
       if (r->argc != 2 ||
-          r->arg_types[0] != TC_ARG_BUF ||
+          (r->arg_types[0] != TC_ARG_BUF && r->arg_types[0] != TC_ARG_BUF_RW) ||
           r->arg_types[1] != TC_ARG_INT ||
           r->ret_type != TC_RET_INT) {
         TC_PUSH(vm, -2);
@@ -17734,6 +17878,12 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_PUSH(vm, -3);
         break;
       }
+      // byte[]-aware (Andreas 14.12.2026); also never read/write past the script's buffer.
+      const bool buf_ib = tc_ref_is_bytes(buf_ref);
+      if (len > 0 && len > tc_ref_maxlen(vm, buf_ref)) {
+        TC_PUSH(vm, -3);
+        break;
+      }
       uint8_t  stack_buf[256];
       uint8_t *call_buf = (len <= (int32_t)sizeof(stack_buf))
                           ? stack_buf
@@ -17743,11 +17893,14 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         break;
       }
       for (int32_t k = 0; k < len; k++) {
-        call_buf[k] = (uint8_t)(buf_base[k] & 0xFF);
+        call_buf[k] = (uint8_t)(tc_chr_get(buf_base, buf_ib, k) & 0xFF);
       }
       // Cast to the (BUF, INT) -> INT shape and invoke.
       typedef int (*tc_blib_buf_int_fn)(uint8_t *, int);
       int32_t result = ((tc_blib_buf_int_fn)r->fn)(call_buf, (int)len);
+      if (r->arg_types[0] == TC_ARG_BUF_RW && buf_base) {          // result buffer: hand the bytes back to the script
+        for (int32_t k = 0; k < len; k++) tc_chr_put(buf_base, buf_ib, k, call_buf[k]);
+      }
       if (call_buf != stack_buf) free(call_buf);
       TC_PUSH(vm, result);
       break;
@@ -17795,7 +17948,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     // ESP32-only with TWAI peripheral. ESP8266 + ESP32 variants without
     // TWAI return 0/-1 cleanly so scripts that conditionally use CAN
     // don't crash the VM.
-#if defined(ESP32) && SOC_TWAI_SUPPORTED
+#if defined(ESP32) && SOC_TWAI_SUPPORTED && !defined(CONFIG_IDF_TARGET_ESP32S31)
     case SYS_TWAI_BEGIN: {  // (rx_pin, tx_pin, bitrate_kbps, mode) -> int 1=ok 0=err
       int32_t mode    = TC_POP(vm);
       int32_t bitrate = TC_POP(vm);
@@ -17998,7 +18151,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!buf || !tc_ble.have_cur) { TC_PUSH(vm, 0); break; }
       int32_t maxc = tc_ref_maxlen(vm, a);
       int n = 0;
-      for (; n < 6 && n < maxc; n++) buf[n] = (int32_t)tc_ble.cur.mac[n];
+      for (; n < 6 && n < maxc; n++) tc_chr_put(buf, tc_ref_is_bytes(a), n, (int32_t)tc_ble.cur.mac[n]);
       TC_PUSH(vm, n);
       break;
     }
@@ -18018,7 +18171,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!buf || !tc_ble.have_cur) { TC_PUSH(vm, 0); break; }
       int32_t maxc = tc_ref_maxlen(vm, a);
       int n = 0;
-      for (; n < tc_ble.cur.mfglen && n < maxc; n++) buf[n] = (int32_t)tc_ble.cur.mfg[n];
+      for (; n < tc_ble.cur.mfglen && n < maxc; n++) tc_chr_put(buf, tc_ref_is_bytes(a), n, (int32_t)tc_ble.cur.mfg[n]);
       TC_PUSH(vm, n);
       break;
     }
@@ -18032,7 +18185,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t mref = TC_POP(vm);
       int32_t *mb = tc_resolve_ref(vm, mref);
       if (!mb) { TC_PUSH(vm, 0); break; }
-      for (int i = 0; i < 6; i++) tc_gatt.mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) tc_gatt.mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       tc_gatt.addrtype = (uint8_t)type;
       tc_gatt.svc = (uint16_t)svc;
       TC_PUSH(vm, 1);
@@ -18051,7 +18205,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *p = tc_resolve_ref(vm, wref);
       if (wlen < 0) wlen = 0;
       if (wlen > (int32_t)sizeof(wb)) wlen = sizeof(wb);
-      if (p) { for (int i = 0; i < wlen; i++) wb[i] = (uint8_t)(p[i] & 0xff); }
+      if (p && wlen > tc_ref_maxlen(vm, wref)) wlen = tc_ref_maxlen(vm, wref);   // byte[]-aware (Andreas 14.12.2026)
+      if (p) { for (int i = 0; i < wlen; i++) wb[i] = (uint8_t)(tc_chr_get(p, tc_ref_is_bytes(wref), i) & 0xff); }
       TC_PUSH(vm, tc_ble_gatt_start(tc_gatt.mac, tc_gatt.addrtype, tc_gatt.svc, chr, 0, p ? wb : nullptr, p ? wlen : 0));
       break;
     }
@@ -18069,7 +18224,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t tmp[MAX_BLE_DATA_LEN_TC];
       int n = tc_ble_gatt_copy(tmp, sizeof(tmp));
       int i = 0;
-      for (; i < n && i < maxc; i++) buf[i] = (int32_t)tmp[i];
+      for (; i < n && i < maxc; i++) tc_chr_put(buf, tc_ref_is_bytes(a), i, (int32_t)tmp[i]);
       TC_PUSH(vm, i);
       break;
     }
@@ -18082,7 +18237,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       const char *svc = tc_get_const_str(vm, cs);
       if (!mb || !svc) { TC_PUSH(vm, 0); break; }
       uint8_t mac[6];
-      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       tc_ble_spp_target(mac, type, svc);
       TC_PUSH(vm, 1);
       break;
@@ -18115,7 +18271,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       TC_UBUF(tmp, 256);
       if (n > (int32_t)sizeof(tmp)) { n = sizeof(tmp); }
       int got = tc_ble_spp_read(tmp, n);
-      for (int i = 0; i < got; i++) { buf[i] = (int32_t)tmp[i]; }
+      for (int i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), i, (int32_t)tmp[i]); }
       TC_PUSH(vm, got);
       break;
     }
@@ -18130,8 +18286,26 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (n > kap) { n = kap; }
       TC_UBUF(tmp, 128);
       if (n > (int32_t)sizeof(tmp)) { n = sizeof(tmp); }
-      for (int i = 0; i < n; i++) { tmp[i] = (uint8_t)(buf[i] & 0xff); }
+      for (int i = 0; i < n; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), i) & 0xff); }
       TC_PUSH(vm, tc_ble_spp_write(uuid, tmp, n));
+      break;
+    }
+    case SYS_BLE_ADV_RAW: {              // bleAdvRaw(addr6, data, len, ms) -> 1; ms 0 = stop
+      int32_t ms   = TC_POP(vm);
+      int32_t n    = TC_POP(vm);
+      int32_t dref = TC_POP(vm);
+      int32_t aref = TC_POP(vm);
+      uint8_t atmp[6], dtmp[31];
+      int32_t alen = 0, dlen = 0;
+      uint8_t *a = tc_ref_bytes(vm, aref, 6, atmp, sizeof(atmp), &alen);
+      uint8_t *d = tc_ref_bytes(vm, dref, n, dtmp, sizeof(dtmp), &dlen);
+      if (!a || alen < 6 || (ms > 0 && (!d || dlen <= 0))) { TC_PUSH(vm, 0); break; }
+      if (dlen > 31) { dlen = 31; }
+      TC_PUSH(vm, tc_ble_adv_raw(a, d, dlen, ms));
+      break;
+    }
+    case SYS_BLE_ADV_BUSY: {             // bleAdvBusy() -> 1 while on air
+      TC_PUSH(vm, tc_ble_adv_busy());
       break;
     }
     case SYS_BLE_SPP_CLOSE: {            // bleSppClose() -> 1
@@ -18146,7 +18320,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *mb  = tc_resolve_ref(vm, mref);
       if (!mb) { TC_PUSH(vm, 0); break; }
       uint8_t mac[6];
-      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       TC_BUF(txt, 700);
       tc_ble_gatt_dump(mac, type, txt, sizeof(txt));
       TC_PUSH(vm, tc_cstr_to_ref(vm, oref, txt));
@@ -18200,7 +18375,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t tmp[MAX_BLE_DATA_LEN_TC];
       int n = tc_ble_srv_read(hh, tmp, sizeof(tmp));
       int i = 0;
-      for (; i < n && i < maxc; i++) buf[i] = (int32_t)tmp[i];
+      for (; i < n && i < maxc; i++) tc_chr_put(buf, tc_ref_is_bytes(vref), i, (int32_t)tmp[i]);
       TC_PUSH(vm, i);
       break;
     }
@@ -18213,7 +18388,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *p = tc_resolve_ref(vm, vref);
       if (vlen < 0) vlen = 0;
       if (vlen > (int32_t)sizeof(wb)) vlen = sizeof(wb);
-      if (p) { for (int i = 0; i < vlen; i++) wb[i] = (uint8_t)(p[i] & 0xff); }
+      if (p && vlen > tc_ref_maxlen(vm, vref)) vlen = tc_ref_maxlen(vm, vref);   // byte[]-aware (Andreas 14.12.2026)
+      if (p) { for (int i = 0; i < vlen; i++) wb[i] = (uint8_t)(tc_chr_get(p, tc_ref_is_bytes(vref), i) & 0xff); }
       tc_ble_srv_set(hh, p ? wb : nullptr, p ? vlen : 0, (id == SYS_BLE_SRV_NOTIFY) ? 1 : 0);
       TC_PUSH(vm, 1);
       break;
@@ -18245,6 +18421,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_BLE_SPP_READ:    TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SPP_WRITE:   TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SPP_CLOSE:   TC_PUSH(vm, 1); break;
+    case SYS_BLE_ADV_RAW:     TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
+    case SYS_BLE_ADV_BUSY:    TC_PUSH(vm, 0); break;
     case SYS_BLE_GATT_DUMP:   TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SRV_INIT:    TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SRV_SERVICE: TC_POP(vm); TC_PUSH(vm, 0); break;
@@ -18906,13 +19084,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t srcMax = tc_ref_maxlen(vm, a);
       char *desc = (char *)malloc(srcMax + 1);
       if (!desc) { TC_PUSH(vm, -1); break; }
-      int32_t len = 0;
-      for (int32_t i = 0; i < srcMax; i++) {
-        if (src[i] == 0) break;
-        desc[i] = (char)(src[i] & 0xFF);
-        len++;
-      }
-      desc[len] = 0;
+      int32_t len = tc_ref_to_cstr(vm, a, desc, srcMax + 1);   // byte[]-aware, NUL-terminated
       // homekit_main declared at top of file
       int32_t ret = homekit_main(desc, 0);
       // desc is used by the HAP thread — don't free it (it's referenced as hk_desc)
@@ -19140,18 +19312,20 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         break;
       }
       // Pull source bytes out of the int32 array into a local buffer.
+      // byte[]-aware (Andreas 14.12.2026): a packed byte[] holds one char per byte.
       int32_t srcMax = tc_ref_maxlen(vm, src_ref);
+      const bool src_ib = tc_ref_is_bytes(src_ref);
       char buf[TC_SHARE_STR_LEN + 1];
       int32_t si = 0;
-      while (src[si] != 0 && si < srcMax && si < (int32_t)sizeof(buf) - 1) {
-        buf[si] = (char)(src[si] & 0xFF);
+      while (si < srcMax && tc_chr_get(src, src_ib, si) != 0 && si < (int32_t)sizeof(buf) - 1) {
+        buf[si] = (char)(tc_chr_get(src, src_ib, si) & 0xFF);
         si++;
       }
       buf[si] = '\0';
       // Detect truncation: source ran past buf capacity. Only flag when
       // the source still has content at si — i.e. we stopped because of
       // buf size, not source NUL.
-      bool truncated = (si == (int32_t)sizeof(buf) - 1) && (si < srcMax) && (src[si] != 0);
+      bool truncated = (si == (int32_t)sizeof(buf) - 1) && (si < srcMax) && (tc_chr_get(src, src_ib, si) != 0);
       if (truncated) {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: shareSetStr(\"%s\") source truncated at %d B (TC_SHARE_STR_LEN=%d). Raise it in user_config_override.h if you need longer strings."),
                key, (int)si, (int)TC_SHARE_STR_LEN);
@@ -19190,7 +19364,6 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *dst = tc_resolve_ref(vm, dst_ref);
       int32_t copied = 0;
       if (key && dst) {
-        int32_t maxSlots = tc_ref_maxlen(vm, dst_ref);
         char buf[TC_SHARE_STR_LEN + 1];
         buf[0] = '\0';
         // 1.6.23 — bounded try-lock (see SYS_SHARE_GET_INT note). STR is the
@@ -19203,7 +19376,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           }
           tc_share_unlock();
         }
-        copied = tc_sprintf_to_ref(dst, maxSlots, buf);
+        copied = tc_cstr_to_ref(vm, dst_ref, buf);   // byte[]-aware: was int32 per char with a BYTE capacity
       }
       TC_PUSH(vm, copied);
       break;
@@ -19330,16 +19503,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!kp || !dp || klen < 16 || dlen < 16) {
         TC_PUSH(vm, 0); break;
       }
-      mbedtls_aes_context ctx;
-      mbedtls_aes_init(&ctx);
-      int rc = enc_flag ? mbedtls_aes_setkey_enc(&ctx, kp, 128)
-                        : mbedtls_aes_setkey_dec(&ctx, kp, 128);
-      if (rc == 0) {
-        rc = mbedtls_aes_crypt_ecb(&ctx,
-              enc_flag ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
-              dp, out);
-      }
-      mbedtls_aes_free(&ctx);
+      int rc = tc_crypto_aes_ecb(kp, enc_flag, dp, out);
       if (rc == 0) {
         tc_ref_put_bytes(vm, data_ref, out, 16);
         TC_PUSH(vm, 1);
@@ -19389,16 +19553,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!kp || !ivp || !bufp || klen < 16 || ivlen < 16 || dlen < len) {
         free(buf); TC_PUSH(vm, 0); break;
       }
-      mbedtls_aes_context ctx;
-      mbedtls_aes_init(&ctx);
-      int rc = enc_flag ? mbedtls_aes_setkey_enc(&ctx, kp, 128)
-                        : mbedtls_aes_setkey_dec(&ctx, kp, 128);
-      if (rc == 0) {
-        rc = mbedtls_aes_crypt_cbc(&ctx,
-              enc_flag ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
-              len, ivp, bufp, bufp);
-      }
-      mbedtls_aes_free(&ctx);
+      int rc = tc_crypto_aes_cbc(kp, enc_flag, len, ivp, bufp, bufp);
       if (rc == 0) {
         tc_ref_put_bytes(vm, data_ref, bufp, len);
         tc_ref_put_bytes(vm, iv_ref,   ivp,  16);   // updated IV
@@ -19443,8 +19598,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t *kp = tc_ref_bytes(vm, key_ref,  klen, kbuf, klen, &kn);
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (!kp || (dlen > 0 && !dp)) { free(kbuf); free(dbuf); TC_PUSH(vm, 0); break; }
-      const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-      int rc = mbedtls_md_hmac(info, kp, klen, dp, dlen, out);
+      int rc = tc_crypto_hmac_sha256(kp, klen, dp, dlen, out);
       free(kbuf); free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 32);
@@ -19480,7 +19634,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (dlen > 0 && !dp) { free(dbuf); TC_PUSH(vm, 0); break; }
       // mbedtls_sha256(buf, len, out, is_sha224=0) — return 0 on success.
-      int rc = mbedtls_sha256(dp, dlen, out, 0);
+      int rc = tc_crypto_sha256(dp, dlen, out);
       free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 32);
@@ -19506,8 +19660,6 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           dlen > 4096) {
         TC_PUSH(vm, 0); break;
       }
-      const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
-      if (!info) { TC_PUSH(vm, 0); break; }   // MD5 not compiled into mbedtls
       // data accepts char[] OR byte[]; the digest goes back via put_bytes.
       uint8_t *dbuf = (uint8_t*)special_malloc(dlen > 0 ? dlen : 1);
       uint8_t out[16];
@@ -19515,7 +19667,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t dn = 0;
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (dlen > 0 && !dp) { free(dbuf); TC_PUSH(vm, 0); break; }
-      int rc = mbedtls_md(info, dp, dlen, out);
+      int rc = tc_crypto_md5(dp, dlen, out);
       free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 16);
@@ -22391,7 +22543,11 @@ static void tc_vm_task(void *param) {
   }
 
   TC_HEAPLOG("task.mainend");
-  slot->main_done = true;   // Phase 1 (main) finished — unblocks the serial autoexec loader
+  // main_done is set at the END of this clean-up, not here: until then tc_slot_dispatchable() refuses the slot. main() has
+  // returned, so vm->halted is already true, and a callback taking the mutex now (EverySecond, a web handler) would run on
+  // frames[0] while tc_free_all_frames() below frees it from under it -> "NULL locals @ ... fp=0 fc=0" in the callback
+  // (crash.log ctx=EverySecond; seen after every TinyCToFlash / TinyCToFs restart, Hans 25.11.2026, and on every normal start
+  // with a small chance).
 
   // Phase-1 persist restore: main() has now allocated the program's heap arrays, so
   // re-apply the heap-persist entries (idx 0x8000|handle) from the .pvs — the pre-main
@@ -22406,6 +22562,7 @@ static void tc_vm_task(void *param) {
   tc_free_all_frames(vm);
   tc_close_vm_files(vm);   // only THIS vm's handles -- leave other slots' open files alone
   tc_output_flush();
+  slot->main_done = true;   // Phase 1 (main) and its clean-up finished: callbacks may enter; unblocks the serial autoexec loader
 
   if (vm->halted && vm->error == TC_OK) {
     AddLog(LOG_LEVEL_INFO, PSTR("TCC: Halted after %u instr, %d callbacks"),
@@ -22595,7 +22752,11 @@ static inline void tc_web_pass_end(void)   { tc_web_pass_deadline = 0; }
 // the wrong predicate is indistinguishable from not waiting at all.
 static inline bool tc_slot_dispatchable(const TcSlot *s) {
   return s->vm.halted && s->vm.error == TC_OK
-      && s->vm.frame_count <= 1 && !s->vm.worker_borrowed;
+      && s->vm.frame_count <= 1 && !s->vm.worker_borrowed
+#ifdef ESP32
+      && (s->main_done || !s->task_running)   // a VM task that has not finished main() AND its clean-up still owns the frames
+#endif
+      ;
 }
 
 // Is this slot worth rendering into the page right now?

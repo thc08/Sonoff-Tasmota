@@ -57,14 +57,37 @@ STD_TARGETS=(
   #                # Matter+camera build overflows internal DRAM (dram0_0_seg by
   #                # ~2 KB as of 1.6.58); not shippable on the 4M WROVER until
   #                # something big moves out of DRAM. Re-enable when it links.
-  tinyc32s3        # ESP32-S3 16MB flash (Matter built in + camera + LVGL + USB host with hub support)
+  tinyc32s3-plugin # ESP32-S3 16MB flash, Matter as plugin only (ships as tinyc32s3.bin, see asset_name); camera + LVGL + USB host with hub support
+  tinyc32s3        # the same with Matter built in (ships as tinyc32s3-matter.bin, see asset_name)
   tinyc32c3        # ESP32-C3           (Matter as plugin only)
   tinyc32c6        # ESP32-C6           (Matter as plugin only)
   tinyc32-p4-full  # ESP32-P4 16MB+PSRAM — FULL: DSI display + LVGL, MIPI camera, audio; Matter as plugin only
   tinyc8266-4M     # ESP8266 4MB — lean (no Matter / LVGL / camera); HWDT fix, runs basic programs
   tinyc32s3-eth-guard   # ESP32-S3 16MB + Ethernet (W5500) + EEBUS Steuerbox (xdrv_126), for Andreas' users (docs/EEBUS_ETHERNET.md)
   tinyc32s3-eth-steuve  # same with the SteuVE driver (xdrv_128); the two drivers exclude each other
+  tinyc32s3-eth-smgw    # ESP32-S3 16MB + Ethernet (W5500) + SD for the SMGW reader (Andreas, docs/smgw/); no EEBUS driver, no FTP server
+  tinyc32s31       # ESP32-S31 16MB + OPI PSRAM (first image 1.6.88); built with its own platform in an isolated PlatformIO core, see pio_cmd
 )
+
+# The S31 needs platform espressif32 2026.11.60 (IDF 6.1), which must not share a core directory with the other platforms
+# (it replaces their packages). It has its own core and venv, set up like the C5 build.
+pio_cmd() {
+  case "$1" in
+    tinyc32s31) echo "PLATFORMIO_CORE_DIR=$HOME/pio_c5_core $HOME/pio_c5_venv/bin/pio" ;;
+    *)          echo "pio" ;;
+  esac
+}
+
+# Build environment -> name of the shipped file. The plugin-only S3 build is THE tinyc32s3 for the testers (1.6.81: the built-in
+# Matter engine costs ~33 KB of static RAM on every S3); the one with Matter built in keeps its environment name tinyc32s3 locally
+# (other local environments extend it) and ships as tinyc32s3-matter.
+asset_name() {
+  case "$1" in
+    tinyc32s3-plugin) echo tinyc32s3 ;;
+    tinyc32s3)        echo tinyc32s3-matter ;;
+    *)                echo "$1" ;;
+  esac
+}
 
 # ─────────── Argument parsing ────────────────────────────────────────────────
 SKIP_BUILD=false
@@ -216,8 +239,14 @@ else
       printf '\033[2m[dry-run]\033[0m pio run -e %s\n' "$env"
     else
       # PlatformIO writes a final summary line; tail keeps the log readable.
-      if ! pio run -e "$env" 2>&1 | tail -8; then
-        die "Build failed for env $env — see output above"
+      PIO="$(pio_cmd "$env")"
+      if ! eval "$PIO run -e '$env'" 2>&1 | tail -8; then
+        # After custom_sdkconfig rebuilt the Arduino libraries (or the platform package was refreshed) the first run can fail
+        # (checkprogsize, "has been removed"); a second run passes. Try once more before giving up.
+        warn "Build failed for env $env — trying once more"
+        if ! eval "$PIO run -e '$env'" 2>&1 | tail -8; then
+          die "Build failed for env $env — see output above"
+        fi
       fi
     fi
   done
@@ -250,7 +279,9 @@ for env in "${STD_TARGETS[@]}"; do
   else
     # ESP32 family: ship .bin (OTA) + .factory.bin (esptool / web installer)
     [[ -f "${src%.bin}.factory.bin" ]] || $DRY_RUN || die "Missing ${src%.bin}.factory.bin"
-    run "cp '$src' '${src%.bin}.factory.bin' '$STAGE_DIR/'"
+    asset="$(asset_name "$env")"
+    run "cp '$src' '$STAGE_DIR/${asset}.bin'"
+    run "cp '${src%.bin}.factory.bin' '$STAGE_DIR/${asset}.factory.bin'"
   fi
 done
 
@@ -269,6 +300,10 @@ for plg in TENSILICA/MATTERF_32.bin RISC/MATTERF_32r.bin TENSILICA/I2SAUDIO_32.b
   run "cp '$PLUGIN_DIR/$plg' '$STAGE_DIR/'"
 done
 
+# S31 audio plugin (RISC-V, hard float; build: tasmota/Plugins/build_plugin.py --plugin USE_I2S_MOD --cpu esp32_riscv --force)
+[[ -f "$PLUGIN_DIR/RISC/I2SAUDIO_32r.bin" ]] || $DRY_RUN || die "Missing $PLUGIN_DIR/RISC/I2SAUDIO_32r.bin"
+run "cp '$PLUGIN_DIR/RISC/I2SAUDIO_32r.bin' '$STAGE_DIR/'"
+
 # IDE + docs
 run "cp '$IDE_GZ' '$STAGE_DIR/'"
 run "cp '$TINYC_DIR/docs/MATTER_PLUGIN.md'    '$STAGE_DIR/'"
@@ -277,14 +312,25 @@ run "cp '$TINYC_DIR/docs/PICOTTS_PLUGIN_DE.md' '$STAGE_DIR/'"
 run "cp '$TINYC_DIR/docs/MATTER_PLUGIN_DE.md' '$STAGE_DIR/'"
 run "cp '$TINYC_DIR/TinyC_Reference.md'    '$STAGE_DIR/'"
 run "cp '$TINYC_DIR/TinyC_Reference_DE.md' '$STAGE_DIR/'"
+# SMGW reader (tinyc32s3-eth-smgw): ONE zip with every file the user needs besides the image (Andreas, 25.11.2026), so nothing
+# is downloaded one by one and Windows cannot append ".txt" to a .tc. Folder "1-SD-Karte" goes onto the SD card as it is
+# (names without version), "2-TinyC-IDE-Slots" is loaded into slots 0..2 through the IDE.
+SMGW_DOCS="$TINYC_DIR/docs/smgw"
+SMGW_ZIP_DIR="$STAGE_DIR/_smgw_zip/SMGW-Dateien"
+run "mkdir -p '$SMGW_ZIP_DIR/1-SD-Karte' '$SMGW_ZIP_DIR/2-TinyC-IDE-Slots'"
+run "cp '$SMGW_DOCS/smgw.html.gz' '$SMGW_DOCS/smgw_kosten.html.gz' '$IDE_GZ' '$SMGW_ZIP_DIR/1-SD-Karte/'"
+run "cp '$SMGW_DOCS'/slot0-smgw_*.tc '$SMGW_DOCS'/slot1-smgwweb_*.tc '$SMGW_DOCS'/slot2-smgwkosten_*.tc '$SMGW_ZIP_DIR/2-TinyC-IDE-Slots/'"
+run "cp '$SMGW_DOCS'/VERSION-*.txt '$SMGW_DOCS/README.md' '$SMGW_DOCS'/ANLEITUNG-SMGW-Leser_*.pdf '$SMGW_DOCS'/Muster-15min-Werte_*.xlsx '$SMGW_ZIP_DIR/'"
+run "(cd '$STAGE_DIR/_smgw_zip' && zip -q -r '$STAGE_DIR/tinyc32s3-eth-smgw-dateien.zip' SMGW-Dateien)"
+run "rm -rf '$STAGE_DIR/_smgw_zip'"
 # EEBUS images (tinyc32s3-eth-*): the pages the drivers read from the file system, the guide and the SteuVE description
 run "cp '$TINYC_DIR/docs/EEBUS_ETHERNET.md' '$STAGE_DIR/'"
 run "cp '$TASMOTA_ROOT/tasmota/tasmota_xdrv_driver/steuerbox.html' '$STAGE_DIR/'"
 run "cp '$TASMOTA_ROOT/tasmota/tasmota_xdrv_driver/steuve.html' '$STAGE_DIR/'"
 run "cp '$TASMOTA_ROOT/info/xdrv_128_eebus_steuve.md' '$STAGE_DIR/'"
-# ESP-NOW wall button for an ESP12 (bare ESP8266, Arduino sketch, own PlatformIO project in docs/espnow_button_esp8266): the binary
+# ESP-NOW wall button for an ESP12 (bare ESP8266, Arduino sketch, own PlatformIO project in tools/espnow_button_esp8266): the binary
 # is built here (unless --skip-build, then the last build is taken) and shipped with the wiring / first-start guides (EN/DE).
-BTN_DIR="$TINYC_DIR/docs/espnow_button_esp8266"
+BTN_DIR="$TASMOTA_ROOT/tools/espnow_button_esp8266"
 if ! $SKIP_BUILD && ! $DRY_RUN; then
   log "Building the ESP-NOW button (ESP8266 sketch)"
   ( cd "$BTN_DIR" && pio run -e esp01_1m 2>&1 | tail -3 ) || die "ESP-NOW button build failed"
@@ -327,27 +373,32 @@ cat > "$COMBINED_NOTES" <<HEADER
 | File | Description |
 |------|-------------|
 | \`tinyc32-4M-plain.bin\` / \`.factory.bin\` | ESP32 4MB classic WROOM — plain (no Matter / no camera) |
-| \`tinyc32s3.bin\` / \`.factory.bin\` | ESP32-S3 — **Matter** built in + camera + **LVGL** GUI + **USB host** on the OTG socket (flash drive as \`/usb\`, USB audio stick, FTDI, behind a hub; see \`USB_HOST.md\`) |
+| \`tinyc32s3.bin\` / \`.factory.bin\` | ESP32-S3 — Matter as a **plugin** (about 33 KB more RAM) + camera + **LVGL** GUI + **USB host** on the OTG socket (flash drive as \`/usb\`, USB audio stick, FTDI, behind a hub; see \`USB_HOST.md\`). Partition table with the \`custom\` plugin partition |
+| \`tinyc32s3-matter.bin\` / \`.factory.bin\` | The same ESP32-S3 build with **Matter built in**. Flash this one over the air if you already run Matter on an S3 |
 | \`tinyc32c3.bin\` / \`.factory.bin\` | ESP32-C3 — Matter as plugin |
 | \`tinyc32c6.bin\` / \`.factory.bin\` | ESP32-C6 — Matter as plugin |
 | \`tinyc32-p4-full.bin\` / \`.factory.bin\` | ESP32-P4 16MB+PSRAM — **FULL**: DSI display + **LVGL**, MIPI camera, audio; Matter as plugin |
 | \`tinyc8266-4M.bin\` / \`.bin.gz\` | **ESP8266** 4MB — lean (no Matter / LVGL / camera); runs basic TinyC programs (HWDT fix). Flash the \`.bin\` (OTA/esptool); no \`.factory.bin\` |
 | \`tinyc32s3-eth-guard.bin\` / \`.factory.bin\` | **EEBUS Steuerbox** on an ESP32-S3 16MB with **Ethernet (W5500)**, e.g. Waveshare ESP32-S3-ETH — no camera / Matter / LVGL. Page \`steuerbox.html\` goes into the file system. See \`EEBUS_ETHERNET.md\` |
 | \`tinyc32s3-eth-steuve.bin\` / \`.factory.bin\` | **EEBUS SteuVE** (controllable consumer), same hardware; page \`steuve.html\`. The two EEBUS drivers exclude each other, hence two images |
+| \`tinyc32s3-eth-smgw.bin\` / \`.factory.bin\` | **SMGW reader** (smart meter gateway over the HAN socket) on the Waveshare ESP32-S3-ETH: SD card (SPI), web password note on the main page, mDNS \`smgw.local\`. **No fixed LAN or Wi-Fi address** (DHCP): connect over Wi-Fi first, then set the LAN address for your gateway on the reader page (tab settings) or with \`EthIPAddress\`. No MQTT or location preset, **no FTP server**. Scripts and pages: everything in one download, \`tinyc32s3-eth-smgw-dateien.zip\` (SD card folder, slot scripts, guide), see \`docs/smgw/\` README |
+| \`tinyc32s31.bin\` / \`.factory.bin\` | **ESP32-S31** (16 MB flash + OPI PSRAM, 320 MHz), first test image: ES8389 audio codec (plugin \`I2SAUDIO_32r.bin\`), USB flash drive as \`/usb\`, SD card, BLE; no camera yet. The layout has no plugin partition: run \`chkpt a4\` once before loading the plugin |
 | \`EEBUS_ETHERNET.md\`, \`steuerbox.html\`, \`steuve.html\`, \`xdrv_128_eebus_steuve.md\` | Guide (EN/DE), the two pages, SteuVE description |
 | \`MATTERF_32.bin\` / \`MATTERF_32r.bin\` | Matter plugin — \`_32\` for the S3, \`_32r\` for C3 / C6 / P4 |
+| \`I2SAUDIO_32r.bin\` | Audio plugin for the ESP32-S31 (RISC-V, ES8389 codec); same installation as \`I2SAUDIO_32.bin\` |
 | \`I2SAUDIO_32.bin\` | Audio plugin (S3/ESP32): audio I/O needs it, the built-in I2S audio is off in these builds. Load like the Matter plugin, tick "Autostart plugins at boot" — see tasmota/tinyc/dfrobot/ANLEITUNG.md |
 | \`PICOTTS_32.bin\` | Text-to-speech plugin (S3/ESP32): \`I2STTS\` speaks with it, no special firmware needed. Needs \`I2SAUDIO_32.bin\` and the voice files, see PICOTTS_PLUGIN.md |
 | \`MATTER_PLUGIN.md\` / \`_DE.md\` | How to install the Matter plugin, EN/DE |
 | \`PICOTTS_PLUGIN.md\` / \`_DE.md\` | How to install the speech plugin, EN/DE |
-| \`espnow_button_esp8266.bin\`, \`ESPNOW_BUTTON_ESP12.md\` / \`_DE.md\` | **ESP-NOW wall button** for a bare ESP-12 (ESP8266, Arduino sketch, not Tasmota): receiver, channel and button code are entered on a web form (config mode, captive portal), one file for every button. Wiring, flashing (\`esptool ... write-flash --flash-mode dout 0x0\`) and first start in the guide. Receiver: `gm24g_lamp.tc` |
+| \`espnow_button_esp8266.bin\`, \`ESPNOW_BUTTON_ESP12.md\` / \`_DE.md\` | **ESP-NOW wall button** for a bare ESP-12 (ESP8266, Arduino sketch, not Tasmota): receiver, channel and button code are entered on a web form (config mode, captive portal), one file for every button. Wiring, flashing (\`esptool ... write-flash --flash-mode dout 0x0\`) and first start in the guide. Receiver: \`gm24g_lamp.tc\` |
 | \`tinyc_ide.html.gz\` | Browser IDE (upload to filesystem) |
 | \`filemanager.html\`, \`filemanager.tcb\` | File manager (Flash / SD / USB, rename, edit, \`.pvs\` → CSV): put both on the file system, \`TinyCRun 1 /filemanager.tcb\` (any slot), button "File Manager" on the main page. Needs this release's firmware |
 | \`TinyC_Reference.md\` / \`_DE.md\` | Documentation EN/DE |
 
-**Matter** (Apple Home / Google / Alexa): built into the S3 build. The C3, C6
-and P4 builds load it as a plugin (\`MATTERF_32r.bin\`) — the built-in engine
-would cost every device about 33 KB of RAM, used or not. Installing the plugin
+**Matter** (Apple Home / Google / Alexa): the S3 (\`tinyc32s3.bin\`), C3, C6 and P4
+builds load it as a plugin (\`MATTERF_32.bin\` for the S3, \`MATTERF_32r.bin\` for the
+others) — the built-in engine would cost every device about 33 KB of RAM, used or
+not. \`tinyc32s3-matter.bin\` is the S3 with Matter built in. Installing the plugin
 formats the file system; follow \`MATTER_PLUGIN.md\` step by step. After that a
 script defines the device (see \`matter_*.tc\` examples); open pairing from the
 \`/mt\` web page (Bind) and add the QR in your controller app.
@@ -387,7 +438,7 @@ log "Recreating GitHub release '$RELEASE_TAG' on $RELEASE_REPO (tag -> $RELEASE_
 # (Plain string list — macOS ships bash 3.2, no associative arrays.)
 SEEN_LIST=" "
 UPLOAD_ASSETS=()
-for f in "$STAGE_DIR"/*.bin "$STAGE_DIR"/*.bin.gz "$STAGE_DIR"/*.gz "$STAGE_DIR"/*.md "$STAGE_DIR"/*.html; do   # *.html: steuerbox.html / steuve.html (EEBUS images)
+for f in "$STAGE_DIR"/*.bin "$STAGE_DIR"/*.bin.gz "$STAGE_DIR"/*.gz "$STAGE_DIR"/*.md "$STAGE_DIR"/*.html "$STAGE_DIR"/*.zip; do   # *.html: steuerbox.html / steuve.html (EEBUS images)
   [[ -f "$f" ]] || continue
   base="$(basename "$f")"
   case "$base" in

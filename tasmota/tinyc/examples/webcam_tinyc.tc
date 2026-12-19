@@ -21,13 +21,15 @@
 //      or: node compile_cli.js webcam_tinyc.tc webcam_tinyc.tcb -DBOARD_WAVESHARE
 //      or: node compile_cli.js webcam_tinyc.tc webcam_tinyc.tcb -DBOARD_GOOUUU
 //      or: node compile_cli.js webcam_tinyc.tc webcam_tinyc.tcb -DBOARD_AITHINKER
+//      or: node compile_cli.js webcam_tinyc.tc webcam_tinyc.tcb -DBOARD_XIAO
+//      or: node compile_cli.js webcam_tinyc.tc webcam_tinyc.tcb -DBOARD_WAVESHARE_ETH   (Waveshare ESP32-S3-ETH with camera, env tinyc32s3-wseth-cam)
 //
 // Camera capture runs in TaskLoop (VM task thread) — required for
 // esp_camera_fb_get() which crashes if called from main thread.
 // ═══════════════════════════════════════════════════════════════════
 
 // ⚠️ BOARD CHOICE — THERE IS NO DEFAULT (18.11.2026). Name your board, either with `-DBOARD_X` on the compiler command line (tc_deploy.mjs, push_tcb.sh,
-// compile_cli.js) or, in the browser IDE, by writing `#define BOARD_X` (BOARD_DFROBOT, BOARD_WAVESHARE, BOARD_GOOUUU or BOARD_AITHINKER) as the FIRST line of this file.
+// compile_cli.js) or, in the browser IDE, by writing `#define BOARD_X` (BOARD_DFROBOT, BOARD_WAVESHARE, BOARD_GOOUUU, BOARD_AITHINKER or BOARD_XIAO) as the FIRST line of this file.
 // Without one the build stops at the `#error` line below. It used to carry a hidden `// @defines: -DBOARD_DFROBOT` comment that the compiler read as a default:
 // a push without -D got the DFRobot pins and night vision on a Goouuu board (camera init failed with 0x106), and in the IDE `#define BOARD_GOOUUU` plus that comment
 // meant TWO boards were defined at once (gemu, 18.11.2026). The blocks below switch the DFRobot defaults off again where another board is named
@@ -35,10 +37,16 @@
 #ifdef BOARD_WAVESHARE
 #undef BOARD_DFROBOT
 #endif
+#ifdef BOARD_WAVESHARE_ETH
+#undef BOARD_DFROBOT
+#endif
 #ifdef BOARD_GOOUUU
 #undef BOARD_DFROBOT
 #endif
 #ifdef BOARD_AITHINKER
+#undef BOARD_DFROBOT
+#endif
+#ifdef BOARD_XIAO
 #undef BOARD_DFROBOT
 #endif
 
@@ -70,6 +78,25 @@ int campins[] = {-1, -1, 38, 8, 7, 21, 39, 40, 42, 46, 48, 47, 45, 17, 18, 41};
 #include "ws_exio.tc"
 #endif
 
+#ifdef BOARD_WAVESHARE_ETH
+// Waveshare ESP32-S3-ETH (W5500 + TF card + DVP camera connector; ESP32-S3R8, 16 MB flash, 8 MB octal PSRAM). NOT tried on the board yet (30.11.2026, board still to arrive):
+// pins from docs.waveshare.com/ESP32-S3-ETH (Arduino page, 09_WIFI_Web_CAM, "Camera Interface") and espboards.dev, see entwuerfe/waveshare_s3_eth_pins_2026-11-30.md.
+// XCLK 3, SIOD 48, SIOC 47, D0..D7 = 41,45,46,42,40,38,15,18, VSYNC 1, HREF 2, PCLK 39. D1/D2 = GPIO45/46 are strapping pins (fine after boot).
+// PWDN/RESET are not given to the driver: Waveshare only lists "ENABLE = GPIO8". MEASURED 30.11.2026: GPIO8 LOW = camera on (cameraInit ok, PID 0x26);
+// GPIO8 HIGH = cameraInit fails with 0x106. The script drives GPIO8 itself (LOW first, HIGH as the fallback), see eth_cam_enable().
+// The W5500 (GPIO 9..14) and the TF card (4..7) do not touch the camera pins. Sensor in the kit: OV5640 (current) or OV2640 (launch kit), both are handled by cameraInit().
+int campins[] = {-1, -1, 3, 48, 47, 18, 15, 38, 40, 42, 46, 45, 41, 1, 2, 39};
+#define CAM_ENABLE_PIN 8
+// First level tried on GPIO8: low; the other one is the fallback. Compile with -DETH_EN_HIGH to start with high.
+#ifdef ETH_EN_HIGH
+#define ETH_EN_FIRST 1
+#else
+#define ETH_EN_FIRST 0
+#endif
+// ESP-DL is in the env tinyc32s3-wseth-cam (same as tinyc32s3), so person detection works here too.
+#define HAS_PERSON
+#endif
+
 #ifdef BOARD_GOOUUU
 // Goouuu ESP32-S3-CAM / ESP32S3_EYE (OV2640)
 int campins[] = {-1, -1, 15, 4, 5, 16, 17, 18, 12, 10, 8, 9, 11, 6, 7, 13};
@@ -78,6 +105,17 @@ int campins[] = {-1, -1, 15, 4, 5, 16, 17, 18, 12, 10, 8, 9, 11, 6, 7, 13};
 #ifdef BOARD_AITHINKER
 // AI-Thinker ESP32-CAM (OV2640), flash LED on GPIO4
 int campins[] = {32, -1, 0, 26, 27, 35, 34, 39, 36, 21, 19, 18, 5, 25, 23, 22};
+// The white flash LED as a NIGHT LIGHT (28.11.2026, MuShibo camera .112): Off / On / Automatic on the "Camera Setup" page.
+// The LED is Tasmota's Relay1 (GPIO4 = Relay, console: Gpio4 224, PowerOnState 0): the script only sets `tasm_power`, exactly like the
+// existing "Use flash LED" option, so no PWM / LEDC on GPIO4 (the camera clock lives on LEDC).
+#define HAS_WLED
+#endif
+
+#ifdef BOARD_XIAO
+// Seeed XIAO ESP32-S3 Sense (OV2640, ESP32-S3R8: 8 MB octal PSRAM, 8 MB flash). 24.11.2026: Pins as saved from the working Tasmota template on .200 (11.11.2026,
+// sicherungen/2026-11-11/n200/KAMERA_PINS.txt) and equal to Seeed's own pin table: XCLK 10, SIOD 40, SIOC 39, VSYNC 38, HREF 47, PCLK 13, Y2..Y9 (= D0..D7) = 15,17,18,16,14,12,11,48.
+// PWDN / RESET are not wired. SD card (SPI 7/8/9, CS 21) is separate and not touched here.
+int campins[] = {-1, -1, 10, 40, 39, 48, 11, 12, 14, 16, 18, 17, 15, 38, 47, 13};
 #endif
 
 // A board must have been named (see BOARD CHOICE above). Stops here, with this line number, instead of with a cryptic "campins" error further down.
@@ -85,7 +123,11 @@ int campins[] = {32, -1, 0, 26, 27, 35, 34, 39, 36, 21, 19, 18, 5, 25, 23, 22};
 #ifndef BOARD_WAVESHARE
 #ifndef BOARD_GOOUUU
 #ifndef BOARD_AITHINKER
-#error NO BOARD NAMED - write  #define BOARD_DFROBOT  (or BOARD_WAVESHARE / BOARD_GOOUUU / BOARD_AITHINKER)  as the first line of this file, or compile with -DBOARD_xxx
+#ifndef BOARD_XIAO
+#ifndef BOARD_WAVESHARE_ETH
+#error NO BOARD NAMED - write  #define BOARD_DFROBOT  (or BOARD_WAVESHARE / BOARD_WAVESHARE_ETH / BOARD_GOOUUU / BOARD_AITHINKER / BOARD_XIAO)  as the first line of this file, or compile with -DBOARD_xxx
+#endif
+#endif
 #endif
 #endif
 #endif
@@ -162,6 +204,15 @@ persist watch int ufl;        // use flash LED
 persist watch int mtl;        // merge pictures into timelapse mjpeg
 persist watch int npic;       // number of pictures per alarm email (1-4)
 persist watch int res;        // resolution, INDEX into the pulldown (not FRAMESIZE_*)
+#ifdef HAS_WLED
+persist watch int led_mode;   // white LED: 0 off, 1 on, 2 automatic (dark = low mean picture brightness)
+persist watch int led_dark;   // automatic: dark below this mean brightness x100 (the "Light" value of the main page)
+persist int led_seen;         // defaults written once
+int led_on;                   // 1 while the LED is lit
+int led_t_on;                 // millis() when the LED was switched on
+int led_test;                 // 1 = automatic is looking at the picture WITHOUT the LED (ambient test)
+int led_t_test;               // millis() when that test started
+#endif
 #ifdef HAS_NIGHT
 // ─── Night vision ───
 // ⚠️ WHY THE DARK PICTURE WAS BAD (measured 05.09.2026 on the DFR1154):
@@ -217,7 +268,18 @@ int person_zuletzt;     // millis() of the last positive run, 0 = never yet
 int person_gesamt;      // counter since start
 int person_ms;          // compute time of the last run
 #endif
+#ifndef CAM_LOOP_DELAY
+#define CAM_LOOP_DELAY 30    // ms pause per TaskLoop round: also the ceiling of the frame rate (1000 / (capture + this)).
+                             // Was 100 (max ~9 fps). 30 ms: XIAO 6.3 -> 15.8 real stream frames/s (25.11.2026); 20 ms once failed to start.
+#endif
 int frame_count;        // total frames captured
+int fps_x10;            // captures per second x 10, mean over the last ~4 s (main page "Captures/s")
+int fps_t0;             // millis() at the start of the current measuring window
+int fps_c0;             // frame_count at the start of the current measuring window
+int new_count;          // captures whose JPEG size differs from the previous one = frames the sensor really delivered
+int last_cap_size;      // size of the previous stream capture
+int new_x10;            // new frames per second x 10 (main page "FPS")
+int new_c0;             // new_count at the start of the current measuring window
 int motion_detect;      // total motion detections
 int doCapture;          // button: capture from web UI
 int doHiRes;            // button: hi-res capture from web UI
@@ -272,6 +334,11 @@ int captureToSlot(int slot) {
         return -1;
     }
     frame_count = frame_count + 1;
+    // A repeated frame has exactly the same size; a new one almost never does (sensor noise changes the JPEG).
+    if (slot == 1) {
+        if (size != last_cap_size) { new_count = new_count + 1; }
+        last_cap_size = size;
+    }
     return size;
 }
 
@@ -602,7 +669,51 @@ void send_alarm_email() {
 // TaskLoop — runs in VM task (Core 1)
 // Camera capture MUST run here, not in EverySecond
 // ═══════════════════════════════════════════════════════════════════
+#ifdef HAS_WLED
+void led_set(int on) {
+    tasm_power = on;                         // Relay1 = the white LED
+    if (on != 0 && led_on == 0) { led_t_on = millis(); }
+    led_on = on;
+}
+
+// Called every TaskLoop round. Automatic: lights up when the picture is dark. A lit scene is brighter, so "it got light again" cannot be read
+// from the picture while the LED burns: every 2 minutes the LED is switched off for 2 s (ambient test) and the picture decides again.
+void led_tick() {
+    int now = millis();
+    if (led_mode == 0) {
+        if (led_on != 0) { led_set(0); }
+        led_test = 0;
+        return;
+    }
+    if (led_mode == 1) {
+        if (led_on == 0 || tasm_power == 0) { led_set(1); }
+        led_test = 0;
+        return;
+    }
+    // automatic
+    if (led_test != 0) {
+        if (now - led_t_test > 2000) {
+            led_test = 0;
+            if (mbright > 0 && mbright < led_dark) { led_set(1); }
+        }
+        return;
+    }
+    if (led_on == 0) {
+        if (mbright > 0 && mbright < led_dark) { led_set(1); }
+    } else {
+        if (now - led_t_on > 120000) {
+            led_set(0);
+            led_test = 1;
+            led_t_test = now;
+        }
+    }
+}
+#endif
+
 void TaskLoop() {
+#ifdef HAS_WLED
+    led_tick();
+#endif
     if (cam_ok != 1) {
         delay(100);
         return;
@@ -736,13 +847,29 @@ void TaskLoop() {
         flash_off();
     }
 
-    delay(100);
+    delay(CAM_LOOP_DELAY);
 }
 
 // ═══════════════════════════════════════════════════════════════════
 // EverySecond — main thread, lightweight checks only
 // ═══════════════════════════════════════════════════════════════════
 void EverySecond() {
+    // Frames per second for the main page: captures made by TaskLoop in a window of at least 4 s.
+    // (frame_count counts captures the script made, i.e. the frames the stream can hand out.)
+    int fps_now = millis();
+    int fps_dt = fps_now - fps_t0;
+    if (frame_count < fps_c0 || fps_t0 == 0) {          // reset (counter cleared) or first call
+        fps_t0 = fps_now;
+        fps_c0 = frame_count;
+        new_c0 = new_count;
+    } else if (fps_dt >= 4000) {
+        fps_x10 = (frame_count - fps_c0) * 10000 / fps_dt;
+        new_x10 = (new_count - new_c0) * 10000 / fps_dt;
+        fps_t0 = fps_now;
+        fps_c0 = frame_count;
+        new_c0 = new_count;
+    }
+
     // Delete old pictures at midnight
     if (tasm_hour == 0 && last_hour != 0) {
         del_old();
@@ -914,6 +1041,9 @@ void EverySecond() {
 #ifdef HAS_NIGHT
         || changed(ir_mode) || changed(ir_lux) || changed(nacht) || changed(nacht_st)
 #endif
+#ifdef HAS_WLED
+        || changed(led_mode) || changed(led_dark)
+#endif
         ) {
         mpeak = 0;                  // tuning restarts with the new settings
         snapshot(limit); snapshot(blim); snapshot(mrun);
@@ -926,6 +1056,9 @@ void EverySecond() {
 #ifdef HAS_NIGHT
         snapshot(ir_mode); snapshot(ir_lux); snapshot(nacht); snapshot(nacht_st);
 #endif
+#ifdef HAS_WLED
+        snapshot(led_mode); snapshot(led_dark);
+#endif
         saveVars();
     }
 }
@@ -936,6 +1069,10 @@ void EverySecond() {
 // ═══════════════════════════════════════════════════════════════════
 void WebCall() {
     webSend("{s}<b style='color:cyan'>Camera</b>{m}{e}");
+    sprintf(buf, "{s}FPS (new frames){m}%d.%d{e}", new_x10 / 10, new_x10 % 10);
+    webSend(buf);
+    sprintf(buf, "{s}Captures/s{m}%d.%d{e}", fps_x10 / 10, fps_x10 % 10);
+    webSend(buf);
     sprintf(buf, "{s}Frames{m}%d{e}", frame_count);
     webSend(buf);
     sprintf(buf, "{s}Motion{m}%d net (raw %d, peak %d, limit %d, %d/%d){e}",
@@ -943,6 +1080,10 @@ void WebCall() {
     webSend(buf);
     sprintf(buf, "{s}Light{m}%d (jump %d){e}", mbright, mjump);
     webSend(buf);
+#ifdef HAS_WLED
+    sprintf(buf, "{s}White LED{m}%d (mode %d){e}", led_on, led_mode);
+    webSend(buf);
+#endif
     sprintf(buf, "{s}Detected{m}%d (%d ignored, light){e}", motion_detect, veto_count);
     webSend(buf);
 #ifdef HAS_PERSON
@@ -1039,6 +1180,12 @@ void WebUI() {
 #else
     webCheckbox(ufl, "Use flash LED");
 #endif
+#ifdef HAS_WLED
+    webSend("<hr><b>&#x1F4A1; White LED (night light)</b>");
+    webPulldown(led_mode, "White LED", "Off|On|Automatic");
+    webSlider(led_dark, 300, 8000, "Automatic: dark below (Light value, mean brightness x100)");
+    webSend("<div class='hint'>Automatic lights the LED when the picture is darker than the threshold. Every 2 minutes it is switched off for 2 seconds to look at the ambient light again. The LED is Tasmota Relay1 (GPIO4): on/off only.</div>");
+#endif
 
     webSend("<hr><b>&#x23F1;&#xFE0F; Timelapse</b>");
     webNumber(rpt, 0, 60, "Take picture every N minutes");
@@ -1119,6 +1266,30 @@ void OnExit() {
 // ═══════════════════════════════════════════════════════════════════
 // MAIN — initialization
 // ═══════════════════════════════════════════════════════════════════
+#ifdef BOARD_WAVESHARE
+// ⚠️ WARM RESTART (24.11.2026, measured on .97): the expander is a chip of its own and is NOT reset when the ESP restarts (Restart command,
+// watchdog), so the camera stays in whatever state it had and cameraInit() fails with 0x106 -- only pulling the USB power helped. On a cold start
+// the expander comes up with all outputs high = EXIO3 (camera PWDN) high, and the script then writes 0x67 = PWDN low: that high->low edge is what
+// wakes the sensor. Here the same edge is made by hand: PWDN high (power down) for 100 ms, then low, then 100 ms for the sensor to settle.
+void ws_cam_power_cycle() {
+    exio_set(EXIO_CAM_PWDN, 1);
+    delay(100);
+    exio_set(EXIO_CAM_PWDN, 0);
+    delay(100);
+}
+#endif
+
+#ifdef BOARD_WAVESHARE_ETH
+// GPIO8 = "ENABLE" on the Waveshare ESP32-S3-ETH camera connector. Measured: it behaves as PWDN (active high = camera off). First try: LOW; HIGH is only a fallback.
+int eth_cam_en_level;
+void eth_cam_enable(int level) {
+    pinMode(CAM_ENABLE_PIN, 3);   // OUTPUT (ESP32 Arduino: INPUT=1, OUTPUT=3)
+    digitalWrite(CAM_ENABLE_PIN, level);
+    eth_cam_en_level = level;
+    delay(100);
+}
+#endif
+
 int main() {
     mot = 0;
     mailout = 0;
@@ -1174,6 +1345,12 @@ int main() {
     if (npic == 0) { npic = 1; }
     if (npic > 4) { npic = 4; }
     if (res_seen == 0) { res = RES_DEFAULT; res_seen = 1; }
+#ifdef HAS_WLED
+    if (led_seen == 0) { led_mode = 0; led_dark = 2500; led_seen = 1; }
+    if (led_dark < 300) { led_dark = 2500; }
+    led_on = 1; led_set(0);                // start dark, whatever the pin did before
+    snapshot(led_mode); snapshot(led_dark);
+#endif
 #ifdef HAS_NIGHT
     if (nacht_seen == 0) {
         ir_mode = 2; ir_lux = 10; nacht = 2; nacht_st = 1;    // automatic, x4/48x
@@ -1220,11 +1397,33 @@ int main() {
     // The expander BEFORE the camera: its outputs are all high after every reset, and EXIO3 = camera PWDN (active high) keeps the sensor powered
     // down, so cameraInit() fails with 0x106 (measured 16.11.2026, first on a good OV2640 module). exio_init() writes 0x67 (PWDN low).
     if (exio_init(0) == 0) { addLog("TCC: Waveshare expander 0x24 not found"); }
+    else { ws_cam_power_cycle(); }
     delay(20);
 #endif
 
+#ifdef BOARD_WAVESHARE_ETH
+    eth_cam_enable(ETH_EN_FIRST);
+#endif
     // Initialize camera
     int ok = initCamera();
+#ifdef BOARD_WAVESHARE_ETH
+    // 0x106 = no sensor found: GPIO8 may be an ENABLE line (active high) -> second try with HIGH (not tried on the board yet, 30.11.2026).
+    if (ok != 0) {
+        addLog("TCC: camera init failed with the first GPIO8 level, trying the other one");
+        eth_cam_enable(1 - ETH_EN_FIRST);
+        ok = initCamera();
+    }
+    if (ok == 0) { if (eth_cam_en_level == 0) addLog("TCC: camera enable GPIO8 = low"); else addLog("TCC: camera enable GPIO8 = high"); }
+#endif
+#ifdef BOARD_WAVESHARE
+    // Second try after another PWDN pulse (24.11.2026), in case the first pulse was not enough.
+    if (ok != 0 && exio_ok == 1) {
+        addLog("TCC: camera init failed, PWDN pulse and one more try");
+        ws_cam_power_cycle();
+        delay(100);
+        ok = initCamera();
+    }
+#endif
     if (ok != 0) {
         return -1;
     }

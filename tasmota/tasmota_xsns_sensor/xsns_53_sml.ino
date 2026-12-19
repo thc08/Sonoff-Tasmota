@@ -297,6 +297,12 @@ void sml_callRxRead(void *self) { ((SML_ESP32_SERIAL*)self)->rxRead(); };
 SML_ESP32_SERIAL::SML_ESP32_SERIAL(uint32_t index) {
   uart_index = index;
   m_valid = true;
+  hws = nullptr;
+  m_buffer = nullptr;
+  m_rx_pin = -1;
+  m_in_pos = m_out_pos = 0;
+  ss_index = 0;
+  serial_buffer_size = 0;
 }
 
 SML_ESP32_SERIAL::~SML_ESP32_SERIAL(void) {
@@ -322,6 +328,7 @@ void SML_ESP32_SERIAL::setbaud(uint32_t speed) {
 void SML_ESP32_SERIAL::end(void) {
   if (m_buffer) {
     free(m_buffer);
+    m_buffer = nullptr;
   }
 }
 
@@ -344,22 +351,35 @@ void SML_ESP32_SERIAL::rx_intr_enable(void) {
 bool SML_ESP32_SERIAL::begin(uint32_t speed, uint32_t smode, int32_t recpin, int32_t trxpin, int32_t invert) {
   if (!m_valid) { return false; }
 
-  m_buffer = 0;
   if (recpin < 0) {
+    if (m_buffer) {
+      // begin() called again (e.g. sml(-1 ...)): keep the buffer and its size, stop the RX interrupt
+      detachInterrupt(m_rx_pin);
+    } else {
+      serial_buffer_size = ESP32_SWS_BUFFER_SIZE;
+      m_buffer = (uint8_t*)malloc(serial_buffer_size);
+      if (m_buffer == NULL) return false;
+    }
     setbaud(speed);
     m_rx_pin = -recpin;
-    serial_buffer_size = ESP32_SWS_BUFFER_SIZE;
-    m_buffer = (uint8_t*)malloc(serial_buffer_size);
-    if (m_buffer == NULL) return false;
+    // reset the indexes before the RX interrupt can write to the buffer
+    m_in_pos = m_out_pos = 0;
+    ss_index = 0;
     pinMode(m_rx_pin, INPUT_PULLUP);
     attachInterruptArg(m_rx_pin, sml_callRxRead, this, CHANGE);
-    m_in_pos = m_out_pos = 0;
     hws = nullptr;
   } else {
     cfgmode = smode;
     m_rx_pin = recpin;
     m_tx_pin = trxpin;
-    hws = new HardwareSerial(uart_index);
+    // create the HardwareSerial object once, later calls (e.g. sml(-1 ...)) reuse it
+    if (hws) {
+      // end() first, so that begin() sets the default RX FIFO full threshold again
+      // (a second begin() on a running object keeps the IDF default of 120 bytes)
+      hws->end();
+    } else {
+      hws = new HardwareSerial(uart_index);
+    }
     if (hws) {
       hws->begin(speed, cfgmode, m_rx_pin, m_tx_pin, invert);
     }
@@ -669,10 +689,17 @@ struct METER_DESC {
   uint8_t  eba_bus;          // EBA_BUS_* bus-sequence state
   uint8_t  eba_phase;        // EBA_* arbitration phase for this meter
   uint8_t  eba_restart;      // restart-on-clobber counter
-  uint32_t eba_syn_us;       // esp_timer_get_time() at the last observed SYN start
+  uint32_t eba_syn_us;       // micros() of the RX event that delivered the last SYN (i.e. its END, not the start bit)
   uint32_t eba_won, eba_lost, eba_late, eba_restarts;  // diagnostics
   uint32_t eba_arm_ms;       // millis() when the current request was armed (watchdog base)
   uint32_t eba_giveup;       // requests the watchdog dropped (never won the bus)
+  // following our own telegram after the win (EBA_TXECHO..EBA_SCRC), all touched by the RX-event task only
+  uint8_t  eba_skip;         // echo bytes of our own streamed telegram still to skip
+  uint8_t  eba_left;         // slave data bytes still to come
+  uint8_t  eba_crc;          // running CRC over the slave reply as on the wire
+  uint8_t  eba_esc;          // 1 = the previous slave byte was EBUS_ESC
+  uint8_t  eba_zz;           // ZZ of the telegram we are sending (copied at the win: ebm_reqbuf may be re-staged meanwhile)
+  uint8_t  eba_hold;         // SYN symbols still to pass before we bid again (own closing SYN included)
 #endif
 #endif
 };
@@ -770,11 +797,24 @@ struct METER_DESC  meter_desc[MAX_METERS];
 #define EBA_R2            5   // wrote QQ in round 2, awaiting read-back
 #define EBA_WON           6   // we own the bus — stream the staged telegram (from byte 1)
 #define EBA_LOST          7   // lost this round — retry on a later SYN
+// After the win we follow our own telegram so we can close it the way a master must (ACK + SYN):
+#define EBA_TXECHO        8   // skipping the read-back of our own streamed bytes
+#define EBA_SACK          9   // awaiting the receiver's ACK of our master part
+#define EBA_SNN          10   // awaiting the slave's NN
+#define EBA_SDATA        11   // counting slave data bytes
+#define EBA_SCRC         12   // awaiting the slave's CRC
+// After closing a telegram we let our own SYN and this many further SYN pass before bidding again, so
+// the other masters get a turn (the spec's lock counter; the value is a conservative guess, not checked).
+#ifndef EBA_HOLDOFF_SYNS
+#define EBA_HOLDOFF_SYNS  1
+#endif
 // Timing (microseconds), per eBUS spec test_1 v1.1.1 section 3.2:
 #define EBA_ARB_MIN_US    4300
 #define EBA_ARB_MAX_US    4456
 #ifndef EBM_ARB_TX_LEAD_US
-#define EBM_ARB_TX_LEAD_US 700  // ESP32-C3 UART write()->wire latency; SCOPE-TUNE per target chip
+#define EBM_ARB_TX_LEAD_US 0    // UART write()->wire latency; SCOPE-TUNE per target chip. Must stay small: the RX event
+                                // arrives >= 4167 us after the SYN start bit, the window closes at 4456 us
+                                // (700 here = arbitration never fires after the 05.12.2026 fix)
 #endif
 #define EBA_MAX_RESTART   3     // restart arbitration up to N times if our byte gets clobbered
 #define EBA_REQ_TMO_MS    3000  // watchdog: drop a queued request that never wins, freeing the slot
@@ -1652,6 +1692,20 @@ uint8_t ebus_CalculateCRC( uint8_t *Data, uint16_t DataLen ) {
    return Crc;
 }
 
+// eBUS CRC over bytes as they go on the wire: the extended symbols are part of the CRC, so a 0xaa in the
+// data counts as a9 01 and a 0xa9 as a9 00 (measured on slave replies by Andreas, 331 of 331 match only in
+// this form). Data = the logical (unescaped) bytes.
+uint8_t ebus_CalculateCRCWire(const uint8_t *Data, uint16_t DataLen) {
+  uint8_t Crc = 0;
+  for (uint16_t i = 0; i < DataLen; i++) {
+    uint8_t b = Data[i];
+    if (b == EBUS_SYNC)     { Crc = ebus_crc8(EBUS_ESC, Crc); Crc = ebus_crc8(0x01, Crc); }
+    else if (b == EBUS_ESC) { Crc = ebus_crc8(EBUS_ESC, Crc); Crc = ebus_crc8(0x00, Crc); }
+    else                    { Crc = ebus_crc8(b, Crc); }
+  }
+  return Crc;
+}
+
 #ifdef USE_SML_CRC
 uint16_t calculateSMLbinCRC(const uint8_t *data, uint16_t length, uint8_t crcmode) {
   uint16_t res=0;
@@ -1987,7 +2041,7 @@ int Ebm_QueueTelegram(uint32_t meter, uint8_t *body, uint8_t len) {
   if (mp->ebm_req) { return -1; }                      // a request is already in flight
   if (len < 5 || len > sizeof(mp->ebm_reqbuf) - 1) { return 0; }
   memcpy(mp->ebm_reqbuf, body, len);
-  mp->ebm_reqbuf[len] = ebus_CalculateCRC(body, len);  // CRC over QQ..last-data
+  mp->ebm_reqbuf[len] = ebus_CalculateCRCWire(body, len);  // CRC over QQ..last-data as on the wire (escaped form)
   mp->ebm_reqlen = len + 1;
 #ifdef USE_SML_EBUS_ARB
   if (mp->ebm_arb && mp->eba_phase == EBA_IDLE) { mp->eba_phase = EBA_ARMED; mp->eba_restart = 0; mp->eba_arm_ms = millis(); }
@@ -2001,10 +2055,35 @@ int Ebm_QueueTelegram(uint32_t meter, uint8_t *body, uint8_t len) {
 // Write our master address into the spec window 4300..4456 us after the SYN start bit; the
 // EBM_ARB_TX_LEAD_US lead compensates the UART write()->wire latency. Returns 1 if written, else
 // 0 (too late this round). MUST be called from the per-symbol hot path, never the 50 ms loop.
+// Fix 05.12.2026 (Andreas, C6 sender): syn_us is the RX-event time, i.e. AFTER the whole SYN byte (10 bits =
+// EBA_SYN_SYM_US) plus the event-task latency -- not the SYN start bit the spec window refers to. The old
+// code treated it as the start bit, waited ~3.6 ms more and put QQ (7f) onto the bus ~8.5 ms after SYN
+// start: its dominant start bit then cleared bit 5 of the next master's ZZ (10 76 -> 10 56, 10 fe -> 10 de,
+// CRC errors on every listener; 0 errors with the sender's requests stopped, 12 in 10 min with them) and
+// 'late' never counted. Now: refer to the SYN start bit and never write outside the window (better to
+// miss a request than to corrupt someone else's telegram).
+// 16.12.2026 (Andreas, measured on the C6 sender): the C6 UART reports a byte ~3990 us (3963..4047) after its
+// start edge, not after the full 4167 us symbol. With 4167 its QQ started ~120 us before the window (4177 us),
+// with 4020 at 4319 us, level with the other masters (600 won, 61 lost, no late starts, no faults). Not measured
+// on other chips: they keep 4167. Tune on the live bus with "Sensor53 t<us>".
+#ifndef EBA_SYN_SYM_US
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+#define EBA_SYN_SYM_US    4020
+#else
+#define EBA_SYN_SYM_US    4167  // one symbol (start + 8 data + stop) @2400 Bd
+#endif
+#endif
+#define EBA_SYM_US        4167  // one full symbol (start + 8 data + stop) @2400 Bd
+#define EBA_ANSWER_MARGIN_US 30  // safety after the stop bit before we answer
+// Runtime-tunable copy of EBA_SYN_SYM_US ("Sensor53 t<us>"): how long before the SYN RX event its start
+// bit was. The UART may deliver the byte mid-stop-bit (~3958 us) rather than at its end (4167 us), which
+// moves our QQ against the other masters' -- tune it on the live bus instead of rebuilding per value.
+uint16_t eba_syn_sym_us = EBA_SYN_SYM_US;
 int Eba_WriteAddr(struct METER_DESC *mp, uint32_t syn_us) {
   if (!mp->meter_ss) { return 0; }
-  uint32_t since = micros() - syn_us;
-  if (since > EBA_ARB_MAX_US) { mp->eba_late++; return 0; }
+  if (mp->meter_ss->available()) { mp->eba_late++; return 0; }   // bytes already follow the SYN -> too late
+  uint32_t since = micros() - syn_us + eba_syn_sym_us;           // time since the SYN start bit
+  if (since + EBM_ARB_TX_LEAD_US > EBA_ARB_MAX_US) { mp->eba_late++; return 0; }
   int32_t wait = (int32_t)EBA_ARB_MIN_US - (int32_t)since - (int32_t)EBM_ARB_TX_LEAD_US;
   if (wait > 0) { delayMicroseconds((unsigned int)wait); }
   uint8_t qq = mp->ebm_qq;
@@ -2013,8 +2092,9 @@ int Eba_WriteAddr(struct METER_DESC *mp, uint32_t syn_us) {
 }
 
 // We won arbitration: stream the staged telegram from byte 1 (QQ already on the bus), AA/A9-escaped.
-void Eba_StreamTelegram(struct METER_DESC *mp) {
-  if (!mp->meter_ss || mp->ebm_reqlen < 2) { return; }
+// Returns the number of wire bytes written (0 = nothing sent); their read-back is skipped afterwards.
+uint8_t Eba_StreamTelegram(struct METER_DESC *mp) {
+  if (!mp->meter_ss || mp->ebm_reqlen < 2) { return 0; }
   uint8_t tx[2 * sizeof(mp->ebm_reqbuf)];
   uint16_t n = 0;
   for (uint8_t i = 1; i < mp->ebm_reqlen; i++) {       // skip QQ (idx 0) — already transmitted
@@ -2025,6 +2105,68 @@ void Eba_StreamTelegram(struct METER_DESC *mp) {
   }
   mp->meter_ss->write(tx, n);
   AddLog(LOG_LEVEL_DEBUG, PSTR("SML: eBUS arb WON qq=%02x -> %u telegram bytes"), mp->ebm_qq, n);
+  return (uint8_t)n;
+}
+
+// Close our telegram: optional master ACK/NAK (ack < 0 = none), then SYN. The SYN comes back as an
+// ordinary symbol, and so does the ACK; both reach the passive decoder, which then sees a complete
+// telegram instead of one the auto-SYN of the bus cut off. We do not bid on our own SYN nor on the
+// next EBA_HOLDOFF_SYNS ones.
+// 16.12.2026 (Andreas, signal display): the UART reports a byte before its stop bit is over, and we used to answer at
+// once -- the master ACK came 4032 us after the start bit of the slave CRC, i.e. the CRC's stop bit was ~272 us long
+// instead of 417 us. Wait until the stop bit is over (rx_us = RX event time of the byte we answer, ~180 us at 4020).
+static void Eba_WaitSymbolEnd(uint32_t rx_us) {
+  int32_t wait = (int32_t)(rx_us + (EBA_SYM_US - eba_syn_sym_us) + EBA_ANSWER_MARGIN_US - micros());
+  if (wait > 0 && wait < 1000) { delayMicroseconds((unsigned int)wait); }
+}
+
+static void Eba_Close(struct METER_DESC *mp, int16_t ack, uint32_t rx_us) {
+  uint8_t tx[2], n = 0;
+  if (ack >= 0) { tx[n++] = (uint8_t)ack; }
+  tx[n++] = EBUS_SYNC;
+  Eba_WaitSymbolEnd(rx_us);
+  mp->meter_ss->write(tx, n);
+  mp->eba_hold = 1 + EBA_HOLDOFF_SYNS;
+  if (mp->ebm_req) { mp->eba_phase = EBA_ARMED; mp->eba_restart = 0; mp->eba_arm_ms = millis(); }
+  else             { mp->eba_phase = EBA_IDLE; }
+}
+
+// Follow the rest of our own telegram symbol by symbol (EBA_TXECHO..EBA_SCRC), called for every symbol.
+// Master-slave: skip our echo, receiver ACK, slave NN + data + CRC (CRC over the wire bytes), then our
+// ACK (00, or ff for a wrong CRC) and SYN. Master-master: receiver ACK, then SYN. Broadcast: SYN
+// right after our CRC. No repetition after a NAK or a wrong slave CRC: the bus is simply released.
+static void Eba_TrackOwn(struct METER_DESC *mp, uint8_t sym, uint32_t rx_us) {
+  if (sym == EBUS_SYNC) {                              // closed by somebody else (auto-SYN): give up
+    mp->eba_phase = mp->ebm_req ? EBA_ARMED : EBA_IDLE;
+    if (mp->ebm_req) { mp->eba_restart = 0; mp->eba_arm_ms = millis(); }
+    return;
+  }
+  uint8_t zz = mp->eba_zz;
+  switch (mp->eba_phase) {
+    case EBA_TXECHO:                                   // the read-back of our own bytes
+      if (--mp->eba_skip) { return; }
+      if (zz == 0xfe) { Eba_Close(mp, -1, rx_us); }      // broadcast: no ACK, release
+      else            { mp->eba_phase = EBA_SACK; }
+      return;
+    case EBA_SACK:
+      if (sym != 0x00 || ebus_is_master(zz)) { Eba_Close(mp, -1, rx_us); return; }   // NAK, or master-master: release
+      mp->eba_phase = EBA_SNN; mp->eba_crc = 0; mp->eba_esc = 0;
+      return;
+    default:                                           // EBA_SNN / EBA_SDATA / EBA_SCRC
+      if (mp->eba_phase != EBA_SCRC) { mp->eba_crc = ebus_crc8(sym, mp->eba_crc); }   // CRC over wire bytes
+      if (mp->eba_esc)           { mp->eba_esc = 0; sym = (uint8_t)(EBUS_ESC + sym); }   // a9 00 -> a9, a9 01 -> aa
+      else if (sym == EBUS_ESC)  { mp->eba_esc = 1; return; }
+      if (mp->eba_phase == EBA_SNN) {
+        if (sym > 16) { Eba_Close(mp, 0xff, rx_us); return; }                         // impossible length
+        mp->eba_left = sym;
+        mp->eba_phase = sym ? EBA_SDATA : EBA_SCRC;
+      } else if (mp->eba_phase == EBA_SDATA) {
+        if (--mp->eba_left == 0) { mp->eba_phase = EBA_SCRC; }
+      } else {                                                                 // EBA_SCRC
+        Eba_Close(mp, (sym == mp->eba_crc) ? 0x00 : 0xff, rx_us);
+      }
+      return;
+  }
 }
 
 // Per-symbol hot path: feed every received bus symbol here WITH a micros() timestamp taken as close
@@ -2055,7 +2197,9 @@ void Eba_OnSymbol(uint32_t meters, uint8_t sym, uint32_t now_us) {
   // 2) SYN bookkeeping + arming the timed address writes
   if (sym == EBUS_SYNC) {
     mp->eba_syn_us = now_us;
-    if (mp->eba_phase == EBA_ARMED) {                  // first free SYN with a staged frame
+    if (mp->eba_hold) {                                // our own closing SYN / the lock SYNs: no bid
+      mp->eba_hold--;
+    } else if (mp->eba_phase == EBA_ARMED) {           // first free SYN with a staged frame
       mp->eba_phase = Eba_WriteAddr(mp, now_us) ? EBA_R1 : EBA_ARMED;
     } else if (mp->eba_phase == EBA_R2WAIT) {          // round-2 SYN
       if (Eba_WriteAddr(mp, now_us)) { mp->eba_phase = EBA_R2; }
@@ -2065,8 +2209,13 @@ void Eba_OnSymbol(uint32_t meters, uint8_t sym, uint32_t now_us) {
 
   // 3) outcome
   if (mp->eba_phase == EBA_WON) {
-    Eba_StreamTelegram(mp);
-    mp->ebm_req = 0; mp->eba_restart = 0; mp->eba_phase = EBA_IDLE;
+    mp->eba_zz = mp->ebm_reqbuf[1];                    // before ebm_req is released: the producer may re-stage the buffer
+    uint8_t n = Eba_StreamTelegram(mp);
+    mp->ebm_req = 0; mp->eba_restart = 0;
+    if (n) { mp->eba_skip = n; mp->eba_phase = EBA_TXECHO; }   // follow the telegram to its end (this symbol was our QQ)
+    else   { mp->eba_phase = EBA_IDLE; }
+  } else if (mp->eba_phase >= EBA_TXECHO) {
+    Eba_TrackOwn(mp, sym, now_us);
   } else if (mp->eba_phase == EBA_LOST) {
     mp->eba_restart = 0;
     mp->eba_phase = mp->ebm_req ? EBA_ARMED : EBA_IDLE;     // keep retrying while a request stands
@@ -2085,6 +2234,116 @@ void Eba_OnSymbol(uint32_t meters, uint8_t sym, uint32_t now_us) {
 // forwards every byte to ebus_feed_byte, so passive decode + the slave response keep working.
 int8_t eba_rx_meter = -1;   // meter index that owns the arb RX-event callback (one eBUS per device)
 
+// ── eBUS edge-timing probe ("Sensor53 e1" on + reset, "Sensor53 e0" off, "Sensor53 e" report) ──────
+// Measures on the RX pin itself what the arbitration timing depends on, with micros() (the base
+// Eba_WriteAddr uses): (1) SYN start bit -> RX event as seen by Eba_RxEvent = the right value for
+// "Sensor53 t"; (2) start bit of the first byte after each SYN relative to the SYN start bit, per
+// received byte value (our own QQ included, read back from the wire). A GPIO edge interrupt on the RX
+// pin runs in parallel to the UART (the GPIO matrix routing to the UART is not touched). Off by default.
+#define EBE_RING      64            // power of 2
+#define EBE_TOL_US    60            // edge match tolerance (bit = 416.7 us @2400 Bd)
+#define EBE_KEYS      12
+volatile uint32_t ebe_ring[EBE_RING];
+volatile uint8_t  ebe_head;
+uint8_t  ebe_on;
+uint32_t ebe_syn_t0;                // start bit of the last SYN, 0 = none pending
+uint32_t ebe_bad;                   // SYN whose edge pattern was not found
+uint32_t ebe_drop;                  // byte values beyond EBE_KEYS
+struct EBE_STAT { uint8_t key; uint32_t n, mn, mx; uint64_t sum; };
+EBE_STAT ebe_syn;                   // SYN start bit -> RX event
+EBE_STAT ebe_qq[EBE_KEYS];          // SYN start bit -> start bit of the following byte
+
+#include <esp_timer.h>
+static void IRAM_ATTR Ebe_Isr(void *arg) {
+  uint8_t h = ebe_head;
+  ebe_ring[h] = (uint32_t)esp_timer_get_time();     // ISR-safe; micros() is the same clock truncated to 32 bit
+  ebe_head = (h + 1) & (EBE_RING - 1);
+}
+
+void Ebe_Add(struct EBE_STAT *s, uint32_t v) {      // 'struct' keeps the generated .ino prototype valid
+  if (!s->n || v < s->mn) { s->mn = v; }
+  if (v > s->mx) { s->mx = v; }
+  s->n++; s->sum += v;
+}
+
+// 1 if an edge lies within EBE_TOL_US of x
+bool Ebe_Near(uint32_t x) {
+  uint8_t h = ebe_head;
+  for (uint32_t i = 1; i <= EBE_RING; i++) {
+    int32_t d = (int32_t)(ebe_ring[(h - i) & (EBE_RING - 1)] - x);
+    if (d >= -EBE_TOL_US && d <= EBE_TOL_US) { return true; }
+  }
+  return false;
+}
+
+// oldest edge in (from, to], 0 = none
+uint32_t Ebe_First(uint32_t from, uint32_t to) {
+  uint8_t h = ebe_head;
+  uint32_t r = 0;
+  for (uint32_t i = 1; i <= EBE_RING; i++) {
+    uint32_t e = ebe_ring[(h - i) & (EBE_RING - 1)];
+    if ((int32_t)(e - to) > 0) { continue; }
+    if ((int32_t)(e - from) <= 0) { break; }
+    r = e;
+  }
+  return r;
+}
+
+void Ebe_OnSymbol(uint8_t sym, uint32_t t) {
+  if (!ebe_on) { return; }
+  if (ebe_syn_t0 && sym != EBUS_SYNC) {
+    // first byte after a SYN: its start bit is the first edge after the SYN's stop bit began (bit 9)
+    uint32_t e = Ebe_First(ebe_syn_t0 + 3700, t);
+    if (e) {
+      EBE_STAT *s = nullptr;
+      for (uint32_t k = 0; k < EBE_KEYS; k++) {
+        if (ebe_qq[k].n && ebe_qq[k].key == sym) { s = &ebe_qq[k]; break; }
+        if (!ebe_qq[k].n) { s = &ebe_qq[k]; s->key = sym; break; }
+      }
+      if (s) { Ebe_Add(s, e - ebe_syn_t0); } else { ebe_drop++; }
+    }
+  }
+  ebe_syn_t0 = 0;
+  if (sym == EBUS_SYNC) {
+    // AA on the wire: start 0, data (LSB first) 0 1 0 1 0 1 0 1, stop 1 -> falling edges at bit 0, 3, 5, 7
+    // (0, 1250, 2083, 2917 us). Take the newest edge c that has the other three at the right distance.
+    uint8_t h = ebe_head;
+    for (uint32_t i = 1; i <= EBE_RING; i++) {
+      uint32_t c = ebe_ring[(h - i) & (EBE_RING - 1)];
+      int32_t age = (int32_t)(t - c);
+      if (age < 2917 - EBE_TOL_US) { continue; }      // too young to be this SYN's start bit
+      if (age > 9000) { break; }
+      if (Ebe_Near(c + 1250) && Ebe_Near(c + 2083) && Ebe_Near(c + 2917)) {
+        Ebe_Add(&ebe_syn, (uint32_t)age);
+        ebe_syn_t0 = c ? c : 1;
+        return;
+      }
+    }
+    ebe_bad++;
+  }
+}
+
+void Ebe_Enable(bool on) {
+  if (eba_rx_meter < 0) { return; }
+  struct METER_DESC *mp = &meter_desc[eba_rx_meter];
+  if (mp->srcpin < 0) { return; }
+  gpio_num_t p = (gpio_num_t)mp->srcpin;
+  if (on) {
+    ebe_on = 0;
+    memset(&ebe_syn, 0, sizeof(ebe_syn)); memset(ebe_qq, 0, sizeof(ebe_qq));
+    ebe_bad = 0; ebe_drop = 0; ebe_syn_t0 = 0;
+    gpio_install_isr_service(0);                     // ESP_ERR_INVALID_STATE = already installed, fine
+    gpio_set_intr_type(p, mp->so_flags.SO_TRX_INVERT ? GPIO_INTR_POSEDGE : GPIO_INTR_NEGEDGE);
+    gpio_isr_handler_add(p, Ebe_Isr, nullptr);
+    gpio_intr_enable(p);
+    ebe_on = 1;
+  } else if (ebe_on) {
+    ebe_on = 0;
+    gpio_intr_disable(p);
+    gpio_isr_handler_remove(p);
+  }
+}
+
 void Eba_RxEvent(void) {
   if (eba_rx_meter < 0) { return; }
   struct METER_DESC *mp = &meter_desc[eba_rx_meter];
@@ -2094,6 +2353,7 @@ void Eba_RxEvent(void) {
     int s = mp->meter_ss->read();
     if (s < 0) { break; }
     Eba_OnSymbol((uint32_t)eba_rx_meter, (uint8_t)s, t);
+    Ebe_OnSymbol((uint8_t)s, t);                     // after the timed QQ write, never before it
   }
 }
 
@@ -2180,13 +2440,14 @@ void sml_shift_in(uint32_t meters, uint32_t shard) {
           if (calculated_crc == extracted_crc) {
             cp->crcfinecnt++;
             //AddLog(LOG_LEVEL_INFO, PSTR("SML: CRC ok"));
-            if (len > mp->sbsiz) {
-              len = mp->sbsiz;
-            }
-            for (uint16_t i=8; i<=cp->teleendpos - 8 - mp->sbsiz; i++) {
+            // scan up to the end sequence and clamp the copy length per entry
+            uint16_t dend = cp->teleendpos - 7;   // first byte of 1B 1B 1B 1B 1A
+            for (uint16_t i = 8; i < dend; i++) {
               if (cp->crcbuff[i] == SML_SYNC || ((mp->flag & NO_SYNC_FLG) != 0)) {
-                if (i+len > cp->teleendpos) len--;
-                memcpy(mp->sbuff, &cp->crcbuff[i],len);
+                uint16_t n = dend - i;
+                if (n > mp->sbsiz) n = mp->sbsiz;
+                memset(mp->sbuff, 0, mp->sbsiz);  // no bytes of the previous entry behind a short one
+                memcpy(mp->sbuff, &cp->crcbuff[i], n);
                 SML_Decode(meters);
               }
             }
@@ -5119,8 +5380,6 @@ next_line:
         }
 
 #ifdef ESP8266
-        // pass the serial config on: TasmotaSerial takes stop bits (8N2 for Modbus), parity is only emulated by an extra
-        // stop bit there. Without it software serial always ran 8N1 and "m2" / "mN2" had no effect (@RaphaelSquair, Tasmota #7004)
         if (mp->meter_ss->begin(mp->params, smode)) {
           mp->meter_ss->flush();
         }
@@ -5320,6 +5579,9 @@ uint32_t SML_Write(int32_t meter, char *hstr) {
     if (sml_globs.mp[meter].so_flags.SO_DISS_PULL) {
       gpio_pullup_dis((gpio_num_t)sml_globs.mp[meter].srcpin);
     }
+#ifdef USE_SML_EBUS_ARB
+    Eba_AttachRx(meter);   // begin() restarts the UART: attach the per-byte RX event and FIFO full threshold again
+#endif
 #endif
   }
   return 1;
@@ -6208,6 +6470,39 @@ bool XSNS_53_cmd(void) {
         } else {
           ResponseTime_P(PSTR(",\"SML\":{\"EbusArb\":\"not attached\"}}"));
         }
+      } else if (*cp == 't') {
+        // eBUS arbitration timing: "Sensor53 t" shows, "Sensor53 t<us>" sets the SYN symbol time
+        // (3500..4500 us, default EBA_SYN_SYM_US) and zeroes the counters, so "Sensor53 a" then
+        // reports the new value alone
+        cp++;
+        if (isdigit(*cp)) {
+          uint32_t us = atoi(cp);
+          if (us >= 3500 && us <= 4500) {
+            eba_syn_sym_us = us;
+            if (eba_rx_meter >= 0) {
+              struct METER_DESC *mp = &meter_desc[eba_rx_meter];
+              mp->eba_won = 0; mp->eba_lost = 0; mp->eba_late = 0; mp->eba_restarts = 0; mp->eba_giveup = 0;
+            }
+          }
+        }
+        ResponseTime_P(PSTR(",\"SML\":{\"EbusArb\":{\"syn_sym_us\":%u}}}"), (unsigned)eba_syn_sym_us);
+      } else if (*cp == 'e') {
+        // eBUS edge-timing probe: "e1" on + reset, "e0" off, "e" report. All times in us from the SYN
+        // start bit: syn = until our RX event, "after" = start bit of the next byte, per byte value [n,min,avg,max]
+        cp++;
+        if (*cp == '1') { Ebe_Enable(true); }
+        else if (*cp == '0') { Ebe_Enable(false); }
+        ResponseTime_P(PSTR(",\"SML\":{\"EbusEdge\":{\"on\":%u,\"syn_sym_us\":%u,\"bad\":%u,\"drop\":%u,\"syn\":[%u,%u,%u,%u],\"after\":{"),
+          (unsigned)ebe_on, (unsigned)eba_syn_sym_us, (unsigned)ebe_bad, (unsigned)ebe_drop, (unsigned)ebe_syn.n,
+          (unsigned)ebe_syn.mn, (unsigned)(ebe_syn.n ? ebe_syn.sum / ebe_syn.n : 0), (unsigned)ebe_syn.mx);
+        bool first = true;
+        for (uint32_t k = 0; k < EBE_KEYS; k++) {
+          if (!ebe_qq[k].n) { break; }
+          ResponseAppend_P(PSTR("%s\"%02x\":[%u,%u,%u,%u]"), first ? "" : ",", ebe_qq[k].key, (unsigned)ebe_qq[k].n,
+            (unsigned)ebe_qq[k].mn, (unsigned)(ebe_qq[k].sum / ebe_qq[k].n), (unsigned)ebe_qq[k].mx);
+          first = false;
+        }
+        ResponseAppend_P(PSTR("}}}}"));
 #endif
       } else {
         serviced = false;
