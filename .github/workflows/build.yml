@@ -18,12 +18,18 @@ jobs:
 
       - name: Rezept anwenden
         run: |
-          cp -f overlay/tasmota/user_config_override.h tasmota/user_config_override.h
-          cp -f overlay/platformio_tasmota_cenv.ini .
-          cp -f overlay/ccache_wrapper.py .
-          if [ -d "overlay/boards" ]; then
-            cp -rf overlay/boards/. boards/
-          fi
+          shopt -s nullglob
+          for f in overlay/*.ini overlay/*.py; do
+            echo "Kopiere $(basename "$f")"
+            cp -f "$f" .
+          done
+          for d in tasmota lib boards partitions pio-tools; do
+            if [ -d "overlay/$d" ]; then
+              echo "Kopiere Ordner $d"
+              mkdir -p "$d"
+              cp -rf "overlay/$d/." "$d/"
+            fi
+          done
 
       - name: Display des POW Elite einschalten
         run: |
