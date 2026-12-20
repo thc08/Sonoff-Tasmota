@@ -6,9 +6,14 @@ import os
 from genericpath import exists
 from os.path import join
 import subprocess
-from colorama import Fore, Back, Style
-import requests
 import re
+from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+
+class _Fore:
+    RED = "\033[31m"
+
+Fore = _Fore()
 
 def cleanFolder():
     with open(HEADER_FILE_PATH, 'w') as file:
@@ -105,15 +110,17 @@ def prepareBerryFiles(files):
             url, alias = parts[0], parts[1] if len(parts) > 1 else None
             url_basename = url.split("/")[-1]
             effective_name = alias or url_basename
-            response = requests.get(url)
-            if response.ok:
+            try:
+                with urlopen(url) as response:
+                    content = response.read()
+            except (HTTPError, URLError) as error:
+                print(Fore.RED + f"Failed to download: {file} ({error})")
+            else:
                 if alias: print("Renaming", url_basename, "to", alias)
                 with open(join(embedded_dir, effective_name), "wb") as f:
-                    f.write(response.content)
+                    f.write(content)
                 addHeaderFile(effective_name)
-                addEntryToModtab(response.content)
-            else:
-                print(Fore.RED + "Failed to download: ", file)
+                addEntryToModtab(content)
             continue
 
         # Local path (relative to PROJECT_DIR or absolute)
