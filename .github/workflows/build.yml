@@ -18,10 +18,18 @@ jobs:
 
       - name: Rezept anwenden
         run: |
-          cp -f overlay/tasmota/user_config_override.h tasmota/user_config_override.h
-          cp -f overlay/platformio_tasmota_cenv.ini .
-          cp -f overlay/ccache_wrapper.py .
-          cp -rf overlay/boards/. boards/
+          shopt -s nullglob
+          for f in overlay/*.ini overlay/*.py; do
+            echo "Kopiere $(basename "$f")"
+            cp -f "$f" .
+          done
+          for d in tasmota lib boards partitions pio-tools; do
+            if [ -d "overlay/$d" ]; then
+              echo "Kopiere Ordner $d"
+              mkdir -p "$d"
+              cp -rf "overlay/$d/." "$d/"
+            fi
+          done
 
       - name: Display des POW Elite einschalten
         run: |
@@ -29,23 +37,20 @@ jobs:
       - name: Python einrichten
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: PlatformIO installieren
-        run: pip install "platformio<6.2.0"
-  
-      - name: Safeboot bauen
         run: |
-          pio run -e tasmota32-safeboot
-          echo "--- gefundene Safeboot-Dateien ---"
-          find . -name "*safeboot*.bin" -not -path "./.pio/libdeps/*" | head -50
-          mkdir -p build_output/firmware variants/tasmota
-          for f in build_output/firmware/tasmota32-safeboot.bin variants/tasmota/tasmota32-safeboot.bin; do
-            if [ -f "$f" ]; then
-              cp "$f" build_output/firmware/tasmota32_ottelo_tc-safeboot.bin
-              cp "$f" variants/tasmota/tasmota32_ottelo_tc-safeboot.bin
-            fi
-          done
+          pip install wheel requests
+          pip install "platformio==6.2.0" || pip install -U platformio
+          pio --version
+
+      - name: Kernversion der Plattform festlegen
+        run: |
+          echo "pioarduino==6.2.0" > "$RUNNER_TEMP/constraints.txt"
+          echo "UV_CONSTRAINT=$RUNNER_TEMP/constraints.txt" >> "$GITHUB_ENV"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/constraints.txt" >> "$GITHUB_ENV"
+          cat "$RUNNER_TEMP/constraints.txt"
 
       - name: Image bauen
         run: pio run -e tasmota32_ottelo_tc
