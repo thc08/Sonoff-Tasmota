@@ -21,7 +21,9 @@ jobs:
           cp -f overlay/tasmota/user_config_override.h tasmota/user_config_override.h
           cp -f overlay/platformio_tasmota_cenv.ini .
           cp -f overlay/ccache_wrapper.py .
-          cp -rf overlay/boards/. boards/
+          if [ -d "overlay/boards" ]; then
+            cp -rf overlay/boards/. boards/
+          fi
 
       - name: Display des POW Elite einschalten
         run: |
