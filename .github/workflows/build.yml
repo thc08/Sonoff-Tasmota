@@ -34,7 +34,7 @@ jobs:
           python-version: '3.11'
 
       - name: PlatformIO installieren
-        run: pip install "platformio<6.2.0"
+        run: pip install "platformio>=6.2.0"
   
       - name: Safeboot bauen
         run: |
