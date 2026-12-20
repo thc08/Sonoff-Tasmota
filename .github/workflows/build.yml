@@ -35,8 +35,8 @@ jobs:
 
       - name: PlatformIO installieren
         run: |
-          pip install "platformio>=6.2.0"
-          pip install colorama requests
+          python -m pip install --upgrade pip
+          python -m pip install "platformio>=6.2.0" colorama requests
   
       - name: Safeboot bauen
         run: |
