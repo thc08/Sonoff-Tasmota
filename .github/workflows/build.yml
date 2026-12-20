@@ -20,7 +20,6 @@ jobs:
         run: |
           cp -f overlay/tasmota/user_config_override.h tasmota/user_config_override.h
           cp -f overlay/platformio_tasmota_cenv.ini .
-          cp -f overlay/platformio_tasmota32.ini .
           cp -f overlay/ccache_wrapper.py .
           cp -rf overlay/boards/. boards/
 
